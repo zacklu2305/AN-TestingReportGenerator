@@ -49,6 +49,7 @@ interface PhotoSlotAreaProps {
     updater: (prev: PhotoItem[]) => PhotoItem[]
   ) => void;
   onError: (message: string) => void;
+  sampleCaption?: string;
 }
 
 interface EditorSession {
@@ -68,6 +69,7 @@ export function PhotoSlotArea({
   photoQueue,
   onUpdateSlotPhotos,
   onError,
+  sampleCaption,
 }: PhotoSlotAreaProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -592,6 +594,10 @@ export function PhotoSlotArea({
             );
           })}
         </div>
+      )}
+
+      {sampleCaption && (
+        <p className="text-[12px] text-[#86868b]">{sampleCaption}</p>
       )}
 
       {/* Photo Editor Modal */}

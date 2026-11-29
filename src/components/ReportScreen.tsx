@@ -11,7 +11,9 @@ import {
   DISABLE_FIELD_MEMORY,
   ENABLE_NEW_LIST,
   ENABLE_PER_TIME_ZERO,
+  ENABLE_SAMPLES,
   apiBuildReport,
+  apiDeletePhoto,
   apiGetReport,
   apiSaveResults,
   getForgetfulFieldId,
@@ -24,10 +26,23 @@ import type {
   LabTableData,
   PhotoItem,
   ReportSuggest,
+  SampleMoreData,
   SavedResults,
 } from '../types';
 import { base64ToBlob, downloadBlob } from '../utils/imageProcessing';
 import { PhotoThumbnailQueue } from '../utils/photoQueue';
+import {
+  MAX_SAMPLES,
+  MAX_SAMPLE_NAME_LENGTH,
+  MAX_SAVED_RESULTS_CHARS,
+  PER_SAMPLE_FIELD_KEYS,
+  PER_SAMPLE_TABLE_KEYS,
+  blockHasPerSampleContent,
+  getSampleSlotName,
+  isPerSampleField,
+  isPerSampleTable,
+  parsePhotoSlotSampleNumber,
+} from '../utils/samples';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ErrorBanner } from './ErrorBanner';
 import { LabTable, parseLabNumber } from './LabTable';
@@ -36,6 +51,11 @@ import {
   isPerTimeZeroBlock,
 } from './PerTimeZeroLabTable';
 import { PhotoSlotArea } from './PhotoSlotArea';
+import {
+  SamplesCard,
+  SamplesErrorBoundary,
+  type SampleDeleteProgress,
+} from './SamplesCard';
 
 interface ReportScreenProps {
   session: string;
@@ -275,6 +295,24 @@ export function ReportScreen({
   >(null);
   const [confirmBackOpen, setConfirmBackOpen] = useState(false);
 
+  // Multi-sample state (active only when ENABLE_SAMPLES is true and >= 2 samples)
+  const [samples, setSamples] = useState<string[]>([]);
+  const [moreSamples, setMoreSamples] = useState<SampleMoreData[]>([]);
+  const [selectedSampleIndex, setSelectedSampleIndex] = useState<number>(0);
+  const [samplesError, setSamplesError] = useState<string | null>(null);
+  const [confirmRemoveLastOpen, setConfirmRemoveLastOpen] = useState(false);
+  const [deleteJob, setDeleteJob] = useState<{
+    sampleName: string;
+    sampleNumber: number;
+    queue: PhotoItem[];
+    index: number;
+    failedError: string | null;
+  } | null>(null);
+
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerHeight, setHeaderHeight] = useState<number>(60);
+  const isMountedRef = useRef(true);
+
   const photoQueueRef = useRef<PhotoThumbnailQueue>(new PhotoThumbnailQueue());
 
   const protocolCards = useMemo(() => buildProtocolCards(meta), [meta]);
@@ -282,6 +320,34 @@ export function ReportScreen({
     () => photos.some((p) => p.uploading),
     [photos]
   );
+
+  const samplesEnabled = ENABLE_SAMPLES && !samplesError;
+  const samplesActive = samplesEnabled && samples.length >= 2;
+  const activeSampleIndex = samplesActive
+    ? Math.min(selectedSampleIndex, samples.length - 1)
+    : 0;
+  const activeSampleName = samplesActive ? (samples[activeSampleIndex] ?? '') : '';
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Measure header height so the sticky Editing bar sits right below it
+  useEffect(() => {
+    if (!samplesActive) return;
+    const el = headerRef.current;
+    if (!el) return;
+    const update = () => {
+      setHeaderHeight(Math.ceil(el.getBoundingClientRect().height));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [samplesActive]);
 
   // Clear thumbnail queue on reportNo change or unmount
   useEffect(() => {
@@ -301,6 +367,12 @@ export function ReportScreen({
     setSavedTime(null);
     setSavedSinceChange(false);
     setCustomTimedTables(new Set());
+    setSamples([]);
+    setMoreSamples([]);
+    setSelectedSampleIndex(0);
+    setSamplesError(null);
+    setConfirmRemoveLastOpen(false);
+    setDeleteJob(null);
     if (DISABLE_FIELD_MEMORY) {
       setGeneral({});
       setSuggest({});
@@ -404,6 +476,86 @@ export function ReportScreen({
           }
         }
         setTables(nextTables);
+
+        // Multi-sample hydration (catch any unexpected error and fall back to normal screen)
+        if (ENABLE_SAMPLES) {
+          try {
+            const rawSamples = savedResults?.samples;
+            if (rawSamples !== undefined && rawSamples !== null) {
+              if (!Array.isArray(rawSamples)) {
+                throw new Error('Invalid samples format');
+              }
+              const parsedSamples = rawSamples
+                .map((s) =>
+                  typeof s === 'string'
+                    ? s.trim().slice(0, MAX_SAMPLE_NAME_LENGTH)
+                    : ''
+                )
+                .filter(Boolean)
+                .slice(0, MAX_SAMPLES);
+
+              if (parsedSamples.length >= 2) {
+                const rawMoreList = savedResults?.more;
+                if (
+                  rawMoreList !== undefined &&
+                  rawMoreList !== null &&
+                  !Array.isArray(rawMoreList)
+                ) {
+                  throw new Error('Invalid samples more format');
+                }
+                const parsedMore: SampleMoreData[] = [];
+                for (let mIdx = 0; mIdx < parsedSamples.length - 1; mIdx++) {
+                  const rawItem = Array.isArray(rawMoreList)
+                    ? rawMoreList[mIdx]
+                    : undefined;
+                  const mValues: Record<string, string> = {};
+                  if (rawItem?.values && typeof rawItem.values === 'object') {
+                    for (const [k, v] of Object.entries(rawItem.values)) {
+                      if (PER_SAMPLE_FIELD_KEYS.has(k)) {
+                        mValues[k] = v != null ? String(v) : '';
+                      }
+                    }
+                  }
+                  const mTables: Record<string, LabTableData> = {};
+                  for (const key of meta.order) {
+                    const block = meta.blocks[key];
+                    if (!block?.table || !PER_SAMPLE_TABLE_KEYS.has(key)) continue;
+                    const savedT = rawItem?.tables?.[key];
+                    const defaultTimes = generateDefaultTimes(block, nextValues);
+                    const usePerTimeZero =
+                      ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(key);
+                    mTables[key] = normalizeLabTable(
+                      savedT,
+                      defaultTimes,
+                      usePerTimeZero
+                    );
+                    if (savedT && Array.isArray(savedT.times)) {
+                      nextCustom.add(`s${mIdx + 1}_${key}`);
+                    }
+                  }
+                  parsedMore.push({ values: mValues, tables: mTables });
+                }
+                setSamples(parsedSamples);
+                setMoreSamples(parsedMore);
+                setSelectedSampleIndex(0);
+              } else {
+                setSamples([]);
+                setMoreSamples([]);
+                setSelectedSampleIndex(0);
+              }
+            } else {
+              setSamples([]);
+              setMoreSamples([]);
+              setSelectedSampleIndex(0);
+            }
+          } catch {
+            setSamplesError('Samples could not be loaded');
+            setSamples([]);
+            setMoreSamples([]);
+            setSelectedSampleIndex(0);
+          }
+        }
+
         setCustomTimedTables(nextCustom);
 
         // Photos
@@ -437,8 +589,37 @@ export function ReportScreen({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isDirty, downloadPhase, hasUploadingPhotos]);
 
+  const createEmptyMoreSample = useCallback(
+    (currentValues: Record<string, string>): SampleMoreData => {
+      const mTables: Record<string, LabTableData> = {};
+      for (const key of meta.order) {
+        const block = meta.blocks[key];
+        if (!block?.table || !PER_SAMPLE_TABLE_KEYS.has(key)) continue;
+        mTables[key] = createEmptyLabTable(
+          generateDefaultTimes(block, currentValues),
+          ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(key)
+        );
+      }
+      return { values: {}, tables: mTables };
+    },
+    [meta]
+  );
+
   const handleFieldChange = useCallback(
     (fieldKey: string, val: string) => {
+      if (samplesActive && activeSampleIndex > 0 && isPerSampleField(fieldKey)) {
+        const moreIdx = activeSampleIndex - 1;
+        setMoreSamples((prev) =>
+          prev.map((item, idx) =>
+            idx === moreIdx
+              ? { ...item, values: { ...item.values, [fieldKey]: val } }
+              : item
+          )
+        );
+        setIsDirty(true);
+        return;
+      }
+
       setValues((prev) => {
         const nextValues = { ...prev, [fieldKey]: val };
 
@@ -463,17 +644,82 @@ export function ReportScreen({
             }
             return changed ? nextTables : prevTables;
           });
+
+          if (ENABLE_SAMPLES) {
+            setMoreSamples((prevMore) => {
+              if (prevMore.length === 0) return prevMore;
+              let anyChanged = false;
+              const nextMore = prevMore.map((item, mIdx) => {
+                let itemChanged = false;
+                const nextItemTables = { ...item.tables };
+                for (const key of meta.order) {
+                  const block = meta.blocks[key];
+                  if (
+                    !block?.table ||
+                    block.table.times?.length ||
+                    !PER_SAMPLE_TABLE_KEYS.has(key)
+                  ) {
+                    continue;
+                  }
+                  if (getHoursFieldKeyForBlock(block) !== fieldKey) continue;
+                  if (customTimedTables.has(`s${mIdx + 1}_${key}`)) continue;
+                  if (!isTableEmpty(item.tables[key])) continue;
+
+                  const newTimes = generateDefaultTimes(block, nextValues);
+                  nextItemTables[key] = createEmptyLabTable(
+                    newTimes,
+                    ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(key)
+                  );
+                  itemChanged = true;
+                }
+                if (itemChanged) {
+                  anyChanged = true;
+                  return { ...item, tables: nextItemTables };
+                }
+                return item;
+              });
+              return anyChanged ? nextMore : prevMore;
+            });
+          }
         }
 
         return nextValues;
       });
       setIsDirty(true);
     },
-    [meta, customTimedTables]
+    [meta, customTimedTables, samplesActive, activeSampleIndex]
   );
 
   const handleTableChange = useCallback(
     (blockKey: string, nextTable: LabTableData) => {
+      if (samplesActive && activeSampleIndex > 0 && isPerSampleTable(blockKey)) {
+        const moreIdx = activeSampleIndex - 1;
+        const customKey = `s${activeSampleIndex}_${blockKey}`;
+        setMoreSamples((prev) =>
+          prev.map((item, idx) => {
+            if (idx !== moreIdx) return item;
+            const old = item.tables[blockKey];
+            if (
+              old &&
+              (old.times.length !== nextTable.times.length ||
+                old.times.some((t, i) => t !== nextTable.times[i]))
+            ) {
+              setCustomTimedTables((prevCustom) => {
+                const copy = new Set(prevCustom);
+                copy.add(customKey);
+                return copy;
+              });
+            }
+            return {
+              ...item,
+              tables: { ...item.tables, [blockKey]: nextTable },
+            };
+          })
+        );
+        setIsDirty(true);
+        return;
+      }
+
       setTables((prev) => {
         const old = prev[blockKey];
         if (
@@ -491,8 +737,142 @@ export function ReportScreen({
       });
       setIsDirty(true);
     },
-    []
+    [samplesActive, activeSampleIndex]
   );
+
+  function handleAddSample(name: string) {
+    if (!samplesEnabled || samples.length >= MAX_SAMPLES || deleteJob) return;
+    const nextSamples = [...samples, name];
+    setSamples(nextSamples);
+    if (nextSamples.length >= 2) {
+      setMoreSamples((prev) => [...prev, createEmptyMoreSample(values)]);
+      setIsDirty(true);
+    }
+  }
+
+  function handleApplySamplePreset(names: string[]) {
+    if (!samplesEnabled || samples.length > 0 || deleteJob) return;
+    const sliced = names.slice(0, MAX_SAMPLES);
+    setSamples(sliced);
+    setMoreSamples(sliced.slice(1).map(() => createEmptyMoreSample(values)));
+    setSelectedSampleIndex(0);
+    setIsDirty(true);
+  }
+
+  function handleRenameSample(index: number, nextName: string) {
+    if (!samplesEnabled || deleteJob) return;
+    setSamples((prev) => prev.map((n, i) => (i === index ? nextName : n)));
+    if (samples.length >= 2) {
+      setIsDirty(true);
+    }
+  }
+
+  function finalizeRemoveLastSample(removedSampleNumber: number) {
+    if (removedSampleNumber <= 1) {
+      // Never delete or overwrite sample 1's data when removing a lone draft sample name
+      setSamples([]);
+      setMoreSamples([]);
+      setSelectedSampleIndex(0);
+      return;
+    }
+    setSamples((prev) => prev.slice(0, removedSampleNumber - 1));
+    setMoreSamples((prev) => prev.slice(0, removedSampleNumber - 2));
+    setPhotos((prev) =>
+      prev.filter(
+        (p) =>
+          p.slot === 'SYSTEM' ||
+          parsePhotoSlotSampleNumber(p.slot) !== removedSampleNumber
+      )
+    );
+    setSelectedSampleIndex((prev) =>
+      Math.max(0, Math.min(prev, removedSampleNumber - 2))
+    );
+    setIsDirty(true);
+  }
+
+  async function runSamplePhotoDeleteStep(job: {
+    sampleName: string;
+    sampleNumber: number;
+    queue: PhotoItem[];
+    index: number;
+    failedError: string | null;
+  }) {
+    if (!isMountedRef.current) return;
+    if (job.index >= job.queue.length) {
+      setDeleteJob(null);
+      finalizeRemoveLastSample(job.sampleNumber);
+      return;
+    }
+
+    setDeleteJob({ ...job, failedError: null });
+    const target = job.queue[job.index];
+
+    try {
+      await apiDeletePhoto(sessionRef.current, target.id);
+      if (!isMountedRef.current) return;
+      photoQueueRef.current.removeCached(target.id);
+      setPhotos((prev) => prev.filter((p) => p.id !== target.id));
+      void runSamplePhotoDeleteStep({
+        ...job,
+        index: job.index + 1,
+        failedError: null,
+      });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setDeleteJob({
+        ...job,
+        failedError:
+          err instanceof Error ? err.message : 'Failed to delete photo.',
+      });
+    }
+  }
+
+  function handleConfirmRemoveLastSample() {
+    setConfirmRemoveLastOpen(false);
+    if (samples.length === 0 || deleteJob) return;
+    const removedSampleNumber = samples.length;
+    const removedSampleName = samples[removedSampleNumber - 1];
+
+    if (removedSampleNumber <= 1) {
+      finalizeRemoveLastSample(1);
+      return;
+    }
+
+    const targetPhotos = photos.filter(
+      (p) =>
+        p.slot !== 'SYSTEM' &&
+        parsePhotoSlotSampleNumber(p.slot) === removedSampleNumber &&
+        !p.uploading &&
+        !p.id.startsWith('temp-')
+    );
+
+    if (targetPhotos.length === 0) {
+      finalizeRemoveLastSample(removedSampleNumber);
+      return;
+    }
+
+    void runSamplePhotoDeleteStep({
+      sampleName: removedSampleName,
+      sampleNumber: removedSampleNumber,
+      queue: targetPhotos,
+      index: 0,
+      failedError: null,
+    });
+  }
+
+  function handleRetryDeleteSamplePhoto() {
+    if (!deleteJob || !deleteJob.failedError) return;
+    void runSamplePhotoDeleteStep({ ...deleteJob, failedError: null });
+  }
+
+  function handleSkipDeleteSamplePhoto() {
+    if (!deleteJob || !deleteJob.failedError) return;
+    void runSamplePhotoDeleteStep({
+      ...deleteJob,
+      index: deleteJob.index + 1,
+      failedError: null,
+    });
+  }
 
   function handleToggleSingleBlock(blockKey: string, nextOn: boolean) {
     setEnabledBlocks((prev) => {
@@ -556,6 +936,52 @@ export function ReportScreen({
     []
   );
 
+  function serializeTableForSave(
+    key: string,
+    block: BlockMeta,
+    sourceTable: LabTableData | undefined
+  ): LabTableData {
+    const usePerTimeZero = ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(key);
+    const t =
+      sourceTable ??
+      createEmptyLabTable(generateDefaultTimes(block, values), usePerTimeZero);
+    if (usePerTimeZero) {
+      const outRows = t.times.map((_, idx) => {
+        const r = t.rows[idx];
+        const rowBase = r?.base
+          ? {
+              L: r.base.L ?? '',
+              a: r.base.a ?? '',
+              b: r.base.b ?? '',
+            }
+          : { L: '', a: '', b: '' };
+        return {
+          L: r?.L ?? '',
+          a: r?.a ?? '',
+          b: r?.b ?? '',
+          base: rowBase,
+        };
+      });
+      const firstBase = outRows[0]?.base
+        ? { ...outRows[0].base }
+        : { L: t.base.L, a: t.base.a, b: t.base.b };
+      return {
+        times: [...t.times],
+        base: firstBase,
+        rows: outRows,
+      };
+    }
+    return {
+      times: [...t.times],
+      base: { L: t.base.L, a: t.base.a, b: t.base.b },
+      rows: t.times.map((_, idx) => ({
+        L: t.rows[idx]?.L ?? '',
+        a: t.rows[idx]?.a ?? '',
+        b: t.rows[idx]?.b ?? '',
+      })),
+    };
+  }
+
   function buildResultsPayload(): SavedResults {
     const orderedBlocks = meta.order.filter(
       (key) => meta.blocks[key]?.always || enabledBlocks.has(key)
@@ -565,62 +991,62 @@ export function ReportScreen({
     for (const key of orderedBlocks) {
       const block = meta.blocks[key];
       if (!block?.table) continue;
-      const usePerTimeZero = ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(key);
-      const t =
-        tables[key] ??
-        createEmptyLabTable(generateDefaultTimes(block, values), usePerTimeZero);
-      if (usePerTimeZero) {
-        const outRows = t.times.map((_, idx) => {
-          const r = t.rows[idx];
-          const rowBase = r?.base
-            ? {
-                L: r.base.L ?? '',
-                a: r.base.a ?? '',
-                b: r.base.b ?? '',
-              }
-            : { L: '', a: '', b: '' };
-          return {
-            L: r?.L ?? '',
-            a: r?.a ?? '',
-            b: r?.b ?? '',
-            base: rowBase,
-          };
-        });
-        const firstBase = outRows[0]?.base
-          ? { ...outRows[0].base }
-          : { L: t.base.L, a: t.base.a, b: t.base.b };
-        outTables[key] = {
-          times: [...t.times],
-          base: firstBase,
-          rows: outRows,
-        };
-      } else {
-        outTables[key] = {
-          times: [...t.times],
-          base: { L: t.base.L, a: t.base.a, b: t.base.b },
-          rows: t.times.map((_, idx) => ({
-            L: t.rows[idx]?.L ?? '',
-            a: t.rows[idx]?.a ?? '',
-            b: t.rows[idx]?.b ?? '',
-          })),
-        };
-      }
+      outTables[key] = serializeTableForSave(key, block, tables[key]);
     }
 
-    return {
+    const payload: SavedResults = {
       size,
       blocks: orderedBlocks,
       values: { ...values },
       tables: outTables,
     };
+
+    if (ENABLE_SAMPLES && !samplesError) {
+      if (samples.length >= 2) {
+        payload.samples = [...samples];
+        const outMore: SampleMoreData[] = [];
+        for (let mIdx = 0; mIdx < samples.length - 1; mIdx++) {
+          const item = moreSamples[mIdx];
+          const mValues: Record<string, string> = {};
+          if (item?.values) {
+            for (const [k, v] of Object.entries(item.values)) {
+              if (PER_SAMPLE_FIELD_KEYS.has(k) && v !== undefined) {
+                mValues[k] = v;
+              }
+            }
+          }
+          const mTables: Record<string, LabTableData> = {};
+          for (const key of orderedBlocks) {
+            const block = meta.blocks[key];
+            if (!block?.table || !PER_SAMPLE_TABLE_KEYS.has(key)) continue;
+            mTables[key] = serializeTableForSave(key, block, item?.tables?.[key]);
+          }
+          outMore.push({ values: mValues, tables: mTables });
+        }
+        payload.more = outMore;
+      } else {
+        payload.samples = [];
+      }
+    }
+
+    return payload;
   }
 
   async function performSave(): Promise<boolean> {
-    if (saving || downloadPhase !== null) return false;
-    setSaving(true);
+    if (saving || downloadPhase !== null || deleteJob !== null) return false;
     setError(null);
+    const payload = buildResultsPayload();
+    if (
+      ENABLE_SAMPLES &&
+      JSON.stringify(payload).length > MAX_SAVED_RESULTS_CHARS
+    ) {
+      setError(
+        'Too much data to save. Remove a sample or shorten the entries.'
+      );
+      return false;
+    }
+    setSaving(true);
     try {
-      const payload = buildResultsPayload();
       await apiSaveResults(sessionRef.current, reportNo, payload);
       setIsDirty(false);
       setSavedTime(formatCurrentTime());
@@ -635,15 +1061,24 @@ export function ReportScreen({
   }
 
   async function handleDownloadWord() {
-    if (downloadPhase !== null || saving || loading) return;
+    if (downloadPhase !== null || saving || loading || deleteJob !== null) return;
     setError(null);
 
     try {
       // Silently save first when user taps Download without tapping Save first
       if (isDirty || !savedSinceChange) {
+        const payload = buildResultsPayload();
+        if (
+          ENABLE_SAMPLES &&
+          JSON.stringify(payload).length > MAX_SAVED_RESULTS_CHARS
+        ) {
+          setError(
+            'Too much data to save. Remove a sample or shorten the entries.'
+          );
+          return;
+        }
         setDownloadPhase('saving');
         try {
-          const payload = buildResultsPayload();
           await apiSaveResults(sessionRef.current, reportNo, payload);
           setIsDirty(false);
           setSavedTime(formatCurrentTime());
@@ -680,27 +1115,69 @@ export function ReportScreen({
     onBack();
   }
 
-  const isBusy = saving || downloadPhase !== null;
+  const isBusy = saving || downloadPhase !== null || deleteJob !== null;
   const generalEntries = Object.entries(general);
   const warnings = Array.isArray(suggest.warnings)
     ? suggest.warnings.filter((w) => w && String(w).trim() !== '')
     : [];
 
+  const maxVisibleSampleNumber = samplesActive ? samples.length : 1;
+
   function getSlotPhotos(slot: string): PhotoItem[] {
     return photos
-      .filter((p) => p.slot === slot)
+      .filter((p) => {
+        if (p.slot !== slot) return false;
+        if (ENABLE_SAMPLES && slot !== 'SYSTEM') {
+          return parsePhotoSlotSampleNumber(p.slot) <= maxVisibleSampleNumber;
+        }
+        return true;
+      })
       .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+  }
+
+  function getFieldDisplayValue(fieldKey: string): string {
+    if (samplesActive && activeSampleIndex > 0 && isPerSampleField(fieldKey)) {
+      return moreSamples[activeSampleIndex - 1]?.values?.[fieldKey] ?? '';
+    }
+    return values[fieldKey] ?? '';
+  }
+
+  function getTableDisplayData(blockKey: string, block: BlockMeta): LabTableData {
+    const usePerTimeZero = ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(blockKey);
+    if (samplesActive && activeSampleIndex > 0 && isPerSampleTable(blockKey)) {
+      return (
+        moreSamples[activeSampleIndex - 1]?.tables?.[blockKey] ??
+        createEmptyLabTable(generateDefaultTimes(block, values), usePerTimeZero)
+      );
+    }
+    return (
+      tables[blockKey] ??
+      createEmptyLabTable(generateDefaultTimes(block, values), usePerTimeZero)
+    );
   }
 
   function renderBlockBody(blockKey: string, block: BlockMeta) {
     const fields = Array.isArray(block.fields) ? block.fields : [];
+    const effectiveSlot =
+      block.slot && samplesEnabled
+        ? getSampleSlotName(block.slot, activeSampleIndex, samplesActive)
+        : block.slot;
+    const samplePhotoCaption =
+      samplesActive && block.slot && block.slot !== 'SYSTEM'
+        ? `Photos of ${activeSampleName}. A photo shared by all samples: add it under the first sample.`
+        : undefined;
+
     return (
       <div className="mt-4 space-y-4">
         {fields.length > 0 && (
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {fields.map(([fieldKey, label]) => {
-              const rawKey = `${blockKey}_${fieldKey}`;
-              const fallbackId = `field-${blockKey}-${fieldKey}`;
+              const sampleSuffix =
+                samplesActive && isPerSampleField(fieldKey)
+                  ? `_s${activeSampleIndex + 1}`
+                  : '';
+              const rawKey = `${blockKey}_${fieldKey}${sampleSuffix}`;
+              const fallbackId = `field-${blockKey}-${fieldKey}${sampleSuffix}`;
               return (
                 <div key={fieldKey} className="flex flex-col gap-1.5">
                   <label
@@ -712,7 +1189,7 @@ export function ReportScreen({
                   <input
                     {...getForgetfulInputAttrs(rawKey, fallbackId)}
                     type="text"
-                    value={values[fieldKey] ?? ''}
+                    value={getFieldDisplayValue(fieldKey)}
                     onChange={(e) => handleFieldChange(fieldKey, e.target.value)}
                     placeholder={`Enter ${label.toLowerCase()}`}
                     className="glass-input h-10 w-full px-3.5 text-[16px] sm:text-[13px] placeholder:text-[#86868b]"
@@ -726,45 +1203,64 @@ export function ReportScreen({
         {block.table &&
           (ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(blockKey) ? (
             <PerTimeZeroLabTable
+              key={
+                samplesActive && isPerSampleTable(blockKey)
+                  ? `${blockKey}-s${activeSampleIndex}`
+                  : blockKey
+              }
               blockKey={blockKey}
               tableMeta={block.table}
-              data={
-                tables[blockKey] ??
-                createEmptyLabTable(generateDefaultTimes(block, values), true)
-              }
+              data={getTableDisplayData(blockKey, block)}
               onChange={(next) => handleTableChange(blockKey, next)}
             />
           ) : (
             <LabTable
+              key={
+                samplesActive && isPerSampleTable(blockKey)
+                  ? `${blockKey}-s${activeSampleIndex}`
+                  : blockKey
+              }
               blockKey={blockKey}
               tableMeta={block.table}
-              data={
-                tables[blockKey] ??
-                createEmptyLabTable(generateDefaultTimes(block, values))
-              }
+              data={getTableDisplayData(blockKey, block)}
               onChange={(next) => handleTableChange(blockKey, next)}
             />
           ))}
 
-        {block.slot && (
+        {effectiveSlot && (
           <PhotoSlotArea
+            key={samplesActive ? effectiveSlot : block.slot}
             session={session}
             reportNo={reportNo}
-            slot={block.slot}
-            photos={getSlotPhotos(block.slot)}
+            slot={effectiveSlot}
+            photos={getSlotPhotos(effectiveSlot)}
             photoQueue={photoQueueRef.current}
             onUpdateSlotPhotos={handleUpdateSlotPhotos}
             onError={(msg) => setError(msg)}
+            sampleCaption={samplePhotoCaption}
           />
         )}
       </div>
     );
   }
 
+  const deleteProgress: SampleDeleteProgress | null = deleteJob
+    ? {
+        sampleName: deleteJob.sampleName,
+        current: Math.min(deleteJob.index + 1, deleteJob.queue.length),
+        total: deleteJob.queue.length,
+        failedError: deleteJob.failedError,
+      }
+    : null;
+
+  const lastSampleName =
+    samples.length > 0 ? samples[samples.length - 1] : '';
+
   return (
     <div className="min-h-dvh flex flex-col pb-12">
       {/* Top Sticky Liquid Glass Nav */}
       <header
+        ref={headerRef}
         className={
           ENABLE_NEW_LIST
             ? 'glass-nav mx-auto w-[calc(100%-2rem)] sm:w-[calc(100%-3rem)] lg:w-[calc(100%-4rem)] max-w-[1376px] mt-3 px-4 sm:px-6 py-3'
@@ -861,6 +1357,52 @@ export function ReportScreen({
           </div>
         </div>
       </header>
+
+      {/* Sticky Editing Tabs Bar (shown only when 2+ samples are active) */}
+      {!loading && samplesActive && (
+        <SamplesErrorBoundary
+          onError={() => {
+            setSamplesError('Samples could not be loaded');
+            setSelectedSampleIndex(0);
+          }}
+        >
+          <div
+            className="sticky z-20 mx-auto w-[calc(100%-2rem)] sm:w-[calc(100%-3rem)] lg:w-[calc(100%-4rem)] max-w-[1376px] mt-2"
+            style={{
+              top: `${ENABLE_NEW_LIST ? headerHeight + 18 : headerHeight + 8}px`,
+            }}
+          >
+            <div className="glass-panel flex items-center gap-2 px-3.5 sm:px-5 py-2 overflow-x-auto">
+              <span className="shrink-0 text-[12px] font-medium text-[#525257] whitespace-nowrap">
+                Editing:
+              </span>
+              <div
+                role="tablist"
+                aria-label="Editing sample"
+                className="flex min-w-0 items-center gap-1.5"
+              >
+                {samples.map((name, idx) => {
+                  const active = activeSampleIndex === idx;
+                  return (
+                    <button
+                      key={`${idx}-${name}`}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSelectedSampleIndex(idx)}
+                      className={`${
+                        active ? 'glass-pill-active' : 'glass-pill'
+                      } shrink-0 px-3.5 py-1.5 text-[12px] font-medium whitespace-nowrap`}
+                    >
+                      {name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </SamplesErrorBoundary>
+      )}
 
       <main className="mx-auto w-full max-w-[1040px] flex-1 space-y-6 px-4 sm:px-6 pt-6">
         {/* Building report status banner */}
@@ -1008,6 +1550,42 @@ export function ReportScreen({
                 </div>
               )}
 
+              {/* Samples card above the first test card */}
+              {ENABLE_SAMPLES &&
+                (samplesError ? (
+                  <p className="px-1 text-[12px] font-medium text-[#ff3b30]">
+                    {samplesError}
+                  </p>
+                ) : (
+                  <SamplesErrorBoundary
+                    onError={() => {
+                      setSamplesError('Samples could not be loaded');
+                      setSelectedSampleIndex(0);
+                    }}
+                  >
+                    <SamplesCard
+                      samples={samples}
+                      selectedSampleIndex={
+                        samples.length > 0
+                          ? Math.min(selectedSampleIndex, samples.length - 1)
+                          : 0
+                      }
+                      deleteProgress={deleteProgress}
+                      onSelectSample={(idx) => setSelectedSampleIndex(idx)}
+                      onAddSample={handleAddSample}
+                      onRenameSample={handleRenameSample}
+                      onRequestRemoveLast={() => {
+                        if (samples.length > 0 && !deleteJob) {
+                          setConfirmRemoveLastOpen(true);
+                        }
+                      }}
+                      onApplyPreset={handleApplySamplePreset}
+                      onRetryDeletePhoto={handleRetryDeleteSamplePhoto}
+                      onSkipDeletePhoto={handleSkipDeleteSamplePhoto}
+                    />
+                  </SamplesErrorBoundary>
+                ))}
+
               <div className="space-y-4">
                 {protocolCards.map((card) => {
                   if (card.kind === 'shared-slot') {
@@ -1026,6 +1604,13 @@ export function ReportScreen({
                           ? card.visKey
                           : null;
                     const activeBlock = activeKey ? meta.blocks[activeKey] : null;
+                    const showSamplePill =
+                      samplesActive &&
+                      Boolean(
+                        activeKey &&
+                          activeBlock &&
+                          blockHasPerSampleContent(activeKey, activeBlock)
+                      );
 
                     return (
                       <div
@@ -1033,9 +1618,16 @@ export function ReportScreen({
                         className="glass-panel p-5 sm:p-6"
                       >
                         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                          <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1d1d1f]">
-                            {activeBlock ? activeBlock.label : card.title}
-                          </h3>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1d1d1f]">
+                              {activeBlock ? activeBlock.label : card.title}
+                            </h3>
+                            {showSamplePill && (
+                              <span className="inline-flex items-center rounded-full bg-[#00227A] px-2.5 py-0.5 text-[11px] font-medium text-white whitespace-nowrap">
+                                {activeSampleName}
+                              </span>
+                            )}
+                          </div>
 
                           {/* 3-way selector: Off / Visual / X-rite */}
                           <div
@@ -1088,6 +1680,10 @@ export function ReportScreen({
                   const { blockKey, block } = card;
                   const isAlways = block.always === true;
                   const isOn = isAlways || enabledBlocks.has(blockKey);
+                  const showSamplePill =
+                    samplesActive &&
+                    isOn &&
+                    blockHasPerSampleContent(blockKey, block);
 
                   return (
                     <div
@@ -1095,9 +1691,16 @@ export function ReportScreen({
                       className="glass-panel p-5 sm:p-6"
                     >
                       <div className="flex items-center justify-between gap-3">
-                        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1d1d1f]">
-                          {block.label}
-                        </h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1d1d1f]">
+                            {block.label}
+                          </h3>
+                          {showSamplePill && (
+                            <span className="inline-flex items-center rounded-full bg-[#00227A] px-2.5 py-0.5 text-[11px] font-medium text-white whitespace-nowrap">
+                              {activeSampleName}
+                            </span>
+                          )}
+                        </div>
 
                         {isAlways ? (
                           <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-[#86868b] whitespace-nowrap">
@@ -1150,6 +1753,17 @@ export function ReportScreen({
           onBack();
         }}
         onCancel={() => setConfirmBackOpen(false)}
+      />
+
+      {/* Confirm removing the last sample */}
+      <ConfirmDialog
+        open={confirmRemoveLastOpen}
+        title="Remove sample"
+        message={`Remove ${lastSampleName}? Its numbers and photos will be deleted.`}
+        confirmLabel="Remove"
+        confirmVariant="danger"
+        onConfirm={handleConfirmRemoveLastSample}
+        onCancel={() => setConfirmRemoveLastOpen(false)}
       />
     </div>
   );

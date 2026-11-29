@@ -44,11 +44,18 @@ export interface LabTableData {
   rows: LabRowReading[];
 }
 
+export interface SampleMoreData {
+  values: Record<string, string>;
+  tables: Record<string, LabTableData>;
+}
+
 export interface SavedResults {
   size: string;
   blocks: string[];
   values: Record<string, string>;
   tables: Record<string, LabTableData>;
+  samples?: string[];
+  more?: SampleMoreData[];
 }
 
 export interface ReportSuggest {

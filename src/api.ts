@@ -28,6 +28,7 @@ export const ENABLE_PER_TIME_ZERO = true;
 export const ENABLE_QUV_ABS_DELTA = true;
 export const ENABLE_FREE_CROP = true;
 export const ENABLE_BRIGHTNESS = true;
+export const ENABLE_SAMPLES = true;
 
 export interface ForgetfulInputAttrs {
   id?: string;
