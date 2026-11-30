@@ -8,6 +8,8 @@ import {
   ArrowUpRight,
   Crop,
   MousePointer2,
+  PanelLeftClose,
+  PanelLeftOpen,
   RotateCcw,
   RotateCw,
   Trash2,
@@ -42,6 +44,8 @@ import {
   rotateCropRect,
 } from '../utils/imageProcessing';
 import { ConfirmDialog } from './ConfirmDialog';
+
+export const PHOTO_EDITOR_V2 = true;
 
 interface PhotoEditorModalProps {
   open: boolean;
@@ -128,6 +132,204 @@ function pointToSegmentDistPx(
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
+interface NormBounds {
+  left: number;
+  centerX: number;
+  right: number;
+  top: number;
+  centerY: number;
+  bottom: number;
+}
+
+interface SnapGuidesState {
+  x: number[];
+  y: number[];
+}
+
+const EMPTY_SNAP_GUIDES: SnapGuidesState = { x: [], y: [] };
+
+function snapArrowEndpoint45(
+  startX: number,
+  startY: number,
+  curX: number,
+  curY: number,
+  boxW: number,
+  boxH: number
+): { x: number; y: number } {
+  const dxPx = (curX - startX) * boxW;
+  const dyPx = (curY - startY) * boxH;
+  const distPx = Math.hypot(dxPx, dyPx);
+  if (distPx < 1) return { x: curX, y: curY };
+
+  const angle = Math.atan2(dyPx, dxPx);
+  const step = Math.PI / 4;
+  const snappedAngle = Math.round(angle / step) * step;
+
+  const rawDxNorm = (distPx * Math.cos(snappedAngle)) / Math.max(1, boxW);
+  const rawDyNorm = (distPx * Math.sin(snappedAngle)) / Math.max(1, boxH);
+
+  let scale = 1;
+  if (rawDxNorm > 1e-6) scale = Math.min(scale, (1 - startX) / rawDxNorm);
+  if (rawDxNorm < -1e-6) scale = Math.min(scale, -startX / rawDxNorm);
+  if (rawDyNorm > 1e-6) scale = Math.min(scale, (1 - startY) / rawDyNorm);
+  if (rawDyNorm < -1e-6) scale = Math.min(scale, -startY / rawDyNorm);
+  scale = Math.max(0, scale);
+
+  return {
+    x: clamp01(startX + rawDxNorm * scale),
+    y: clamp01(startY + rawDyNorm * scale),
+  };
+}
+
+function getAnnotationBounds(
+  ann: PhotoAnnotation,
+  ctx: CanvasRenderingContext2D | null,
+  previewW: number,
+  previewH: number
+): NormBounds {
+  if (ann.type === 'arrow') {
+    const left = Math.min(ann.x1, ann.x2);
+    const right = Math.max(ann.x1, ann.x2);
+    const top = Math.min(ann.y1, ann.y2);
+    const bottom = Math.max(ann.y1, ann.y2);
+    return {
+      left,
+      centerX: (left + right) / 2,
+      right,
+      top,
+      centerY: (top + bottom) / 2,
+      bottom,
+    };
+  }
+
+  let normW = Math.max(0.04, ann.text.length * ann.size * 0.55);
+  let normH = Math.max(0.03, ann.size * 1.2);
+  if (ctx) {
+    const measured = measureTextAnnotationBox(ctx, ann, previewW, previewH);
+    const isRotated90 = ann.rotate === 90 || ann.rotate === -90;
+    const visW = isRotated90 ? measured.textHeight : measured.textWidth;
+    const visH = isRotated90 ? measured.textWidth : measured.textHeight;
+    normW = visW / Math.max(1, previewW);
+    normH = visH / Math.max(1, previewH);
+  }
+  return {
+    left: ann.x - normW / 2,
+    centerX: ann.x,
+    right: ann.x + normW / 2,
+    top: ann.y - normH / 2,
+    centerY: ann.y,
+    bottom: ann.y + normH / 2,
+  };
+}
+
+function dedupeGuides(vals: number[]): number[] {
+  const out: number[] = [];
+  for (const v of vals) {
+    if (!out.some((existing) => Math.abs(existing - v) < 0.0008)) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function computeSmartSnap(
+  rawBounds: NormBounds,
+  otherBoundsList: NormBounds[],
+  boxW: number,
+  boxH: number
+): { snapDx: number; snapDy: number; guides: SnapGuidesState } {
+  const threshX = 6 / Math.max(1, boxW);
+  const threshY = 6 / Math.max(1, boxH);
+
+  let bestDiffX = threshX + 1e-9;
+  let snapDx = 0;
+
+  const checkX = (dragAnchor: number, target: number) => {
+    const diff = Math.abs(target - dragAnchor);
+    if (diff <= threshX && diff < bestDiffX) {
+      bestDiffX = diff;
+      snapDx = target - dragAnchor;
+    }
+  };
+
+  // Photo horizontal center aligns with dragged object's horizontal center
+  checkX(rawBounds.centerX, 0.5);
+  for (const other of otherBoundsList) {
+    const tXs = [other.left, other.centerX, other.right];
+    const dXs = [rawBounds.left, rawBounds.centerX, rawBounds.right];
+    for (const d of dXs) {
+      for (const t of tXs) {
+        checkX(d, t);
+      }
+    }
+  }
+
+  let bestDiffY = threshY + 1e-9;
+  let snapDy = 0;
+
+  const checkY = (dragAnchor: number, target: number) => {
+    const diff = Math.abs(target - dragAnchor);
+    if (diff <= threshY && diff < bestDiffY) {
+      bestDiffY = diff;
+      snapDy = target - dragAnchor;
+    }
+  };
+
+  // Photo vertical center aligns with dragged object's vertical center
+  checkY(rawBounds.centerY, 0.5);
+  for (const other of otherBoundsList) {
+    const tYs = [other.top, other.centerY, other.bottom];
+    const dYs = [rawBounds.top, rawBounds.centerY, rawBounds.bottom];
+    for (const d of dYs) {
+      for (const t of tYs) {
+        checkY(d, t);
+      }
+    }
+  }
+
+  const snapped: NormBounds = {
+    left: rawBounds.left + snapDx,
+    centerX: rawBounds.centerX + snapDx,
+    right: rawBounds.right + snapDx,
+    top: rawBounds.top + snapDy,
+    centerY: rawBounds.centerY + snapDy,
+    bottom: rawBounds.bottom + snapDy,
+  };
+
+  const vGuides: number[] = [];
+  const hGuides: number[] = [];
+  const eps = 0.0008;
+
+  if (Math.abs(snapped.centerX - 0.5) <= eps) vGuides.push(0.5);
+  if (Math.abs(snapped.centerY - 0.5) <= eps) hGuides.push(0.5);
+
+  for (const other of otherBoundsList) {
+    const tXs = [other.left, other.centerX, other.right];
+    const dXs = [snapped.left, snapped.centerX, snapped.right];
+    for (const d of dXs) {
+      for (const t of tXs) {
+        if (Math.abs(d - t) <= eps) vGuides.push(t);
+      }
+    }
+    const tYs = [other.top, other.centerY, other.bottom];
+    const dYs = [snapped.top, snapped.centerY, snapped.bottom];
+    for (const d of dYs) {
+      for (const t of tYs) {
+        if (Math.abs(d - t) <= eps) hGuides.push(t);
+      }
+    }
+  }
+
+  return {
+    snapDx,
+    snapDy,
+    guides: {
+      x: dedupeGuides(vGuides),
+      y: dedupeGuides(hGuides),
+    },
+  };
+}
+
 export function PhotoEditorModal({
   open,
   sourceImage,
@@ -160,11 +362,17 @@ export function PhotoEditorModal({
   // Live draft arrow while dragging
   const [draftArrow, setDraftArrow] = useState<ArrowAnnotation | null>(null);
 
-  // Pending text placement box after tapping in Text tool
+  // V2 state: straight arrow toggle, panel collapse, smart guides
+  const [straightArrow, setStraightArrow] = useState<boolean>(false);
+  const [panelCollapsed, setPanelCollapsed] = useState<boolean>(false);
+  const [snapGuides, setSnapGuides] = useState<SnapGuidesState>(EMPTY_SNAP_GUIDES);
+
+  // Pending text placement box after tapping in Text tool (or editing existing text in V2)
   const [pendingText, setPendingText] = useState<{
     x: number;
     y: number;
     text: string;
+    editIndex?: number;
   } | null>(null);
 
   // Confirmation dialog when changing rotation/crop after placing annotations
@@ -172,9 +380,24 @@ export function PhotoEditorModal({
     useState<PendingClearAction | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textBoxRef = useRef<HTMLDivElement | null>(null);
+  const lastTextTapRef = useRef<{
+    index: number;
+    time: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const lastPointerRef = useRef<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const basePreviewRef = useRef<ImageData | null>(null);
   const previewDimsRef = useRef<{ width: number; height: number }>({
@@ -205,17 +428,43 @@ export function PhotoEditorModal({
       setSelectedIndex(null);
       setUndoStack([]);
       setDraftArrow(null);
+      setStraightArrow(false);
+      setPanelCollapsed(false);
+      setSnapGuides(EMPTY_SNAP_GUIDES);
       setPendingText(null);
       setPendingClearAction(null);
+      lastTextTapRef.current = null;
+      lastPointerRef.current = null;
     }
   }, [open, sourceImage, initialParams]);
 
-  // Focus text input when user taps canvas in Text tool
+  // Focus text input/textarea when user taps canvas in Text tool or edits existing text
   useEffect(() => {
-    if (pendingText) {
-      requestAnimationFrame(() => textInputRef.current?.focus());
-    }
+    if (!pendingText) return;
+    requestAnimationFrame(() => {
+      if (PHOTO_EDITOR_V2) {
+        const ta = textAreaRef.current;
+        if (ta) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+          ta.style.height = 'auto';
+          ta.style.height = `${Math.min(Math.max(ta.scrollHeight, 42), 200)}px`;
+        }
+      } else {
+        textInputRef.current?.focus();
+      }
+    });
   }, [pendingText !== null]);
+
+  // Auto-grow textarea height as lines are added in V2
+  useEffect(() => {
+    if (!PHOTO_EDITOR_V2 || !pendingText) return;
+    const ta = textAreaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight, 42), 200)}px`;
+  }, [pendingText?.text]);
 
   const annotateCropX = activeMode === 'annotate' ? params.crop.x : 0;
   const annotateCropY = activeMode === 'annotate' ? params.crop.y : 0;
@@ -366,11 +615,39 @@ export function PhotoEditorModal({
 
       // Draw annotations LAST so they remain sharp and unfiltered in live preview
       if (ENABLE_ANNOTATIONS) {
-        const listToDraw: PhotoAnnotation[] = [...annotations];
+        let listToDraw: PhotoAnnotation[] = [...annotations];
+        const editingExistingIndex =
+          PHOTO_EDITOR_V2 &&
+          activeMode === 'annotate' &&
+          pendingText &&
+          pendingText.editIndex !== undefined
+            ? pendingText.editIndex
+            : undefined;
+
+        if (editingExistingIndex !== undefined && pendingText) {
+          listToDraw = listToDraw.map((item, idx) =>
+            idx === editingExistingIndex && item.type === 'text'
+              ? {
+                  ...item,
+                  text: pendingText.text,
+                  color: annColor,
+                  size: textSizePct / 100,
+                  rotate: textRotate,
+                  outline: textOutline,
+                }
+              : item
+          );
+        }
+
         if (activeMode === 'annotate' && draftArrow) {
           listToDraw.push(draftArrow);
         }
-        if (activeMode === 'annotate' && pendingText && pendingText.text.trim()) {
+        if (
+          activeMode === 'annotate' &&
+          pendingText &&
+          editingExistingIndex === undefined &&
+          pendingText.text.trim()
+        ) {
           listToDraw.push({
             type: 'text',
             x: pendingText.x,
@@ -430,6 +707,155 @@ export function PhotoEditorModal({
     textSizePct,
     textRotate,
     textOutline,
+  ]);
+
+  // V2 keyboard handlers: Delete/Backspace to remove selected annotation, live Shift arrow snap, Alt clears guides
+  useEffect(() => {
+    if (!open || !PHOTO_EDITOR_V2 || activeMode !== 'annotate') return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') {
+        const drag = annDragRef.current;
+        const pt = lastPointerRef.current;
+        if (drag && pt) {
+          if (drag.type === 'draw-arrow') {
+            const snapped = snapArrowEndpoint45(
+              drag.startX,
+              drag.startY,
+              pt.x,
+              pt.y,
+              pt.width,
+              pt.height
+            );
+            setDraftArrow({
+              type: 'arrow',
+              x1: drag.startX,
+              y1: drag.startY,
+              x2: snapped.x,
+              y2: snapped.y,
+              color: annColor,
+              width: arrowThickness / 1000,
+              double: doubleArrow,
+            });
+          } else if (drag.type === 'arrow-handle') {
+            setParams((prev) => {
+              const list = prev.annotations ?? [];
+              const target = list[drag.index];
+              if (!target || target.type !== 'arrow') return prev;
+              const fx = drag.end === 'start' ? target.x2 : target.x1;
+              const fy = drag.end === 'start' ? target.y2 : target.y1;
+              const snapped = snapArrowEndpoint45(
+                fx,
+                fy,
+                pt.x,
+                pt.y,
+                pt.width,
+                pt.height
+              );
+              const updated: ArrowAnnotation =
+                drag.end === 'start'
+                  ? { ...target, x1: snapped.x, y1: snapped.y }
+                  : { ...target, x2: snapped.x, y2: snapped.y };
+              return {
+                ...prev,
+                annotations: list.map((item, idx) =>
+                  idx === drag.index ? updated : item
+                ),
+              };
+            });
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'Alt') {
+        if (annDragRef.current) {
+          setSnapGuides(EMPTY_SNAP_GUIDES);
+        }
+        return;
+      }
+
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !pendingText &&
+        !pendingClearAction &&
+        selectedIndex !== null
+      ) {
+        const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
+        if (
+          activeTag === 'input' ||
+          activeTag === 'textarea' ||
+          activeTag === 'select'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        const idxToRemove = selectedIndex;
+        setParams((prev) => {
+          const current = prev.annotations ?? [];
+          setUndoStack((stack) => [...stack.slice(-29), current]);
+          return {
+            ...prev,
+            annotations: current.filter((_, idx) => idx !== idxToRemove),
+          };
+        });
+        setSelectedIndex(null);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') {
+        const drag = annDragRef.current;
+        const pt = lastPointerRef.current;
+        if (drag && pt && !straightArrow) {
+          if (drag.type === 'draw-arrow') {
+            setDraftArrow({
+              type: 'arrow',
+              x1: drag.startX,
+              y1: drag.startY,
+              x2: pt.x,
+              y2: pt.y,
+              color: annColor,
+              width: arrowThickness / 1000,
+              double: doubleArrow,
+            });
+          } else if (drag.type === 'arrow-handle') {
+            setParams((prev) => {
+              const list = prev.annotations ?? [];
+              const target = list[drag.index];
+              if (!target || target.type !== 'arrow') return prev;
+              const updated: ArrowAnnotation =
+                drag.end === 'start'
+                  ? { ...target, x1: pt.x, y1: pt.y }
+                  : { ...target, x2: pt.x, y2: pt.y };
+              return {
+                ...prev,
+                annotations: list.map((item, idx) =>
+                  idx === drag.index ? updated : item
+                ),
+              };
+            });
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    open,
+    activeMode,
+    pendingText,
+    pendingClearAction,
+    selectedIndex,
+    straightArrow,
+    annColor,
+    arrowThickness,
+    doubleArrow,
   ]);
 
   if (!open || !sourceImage) return null;
@@ -841,6 +1267,12 @@ export function PhotoEditorModal({
   function handleAnnotatePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     const pt = getRelativePoint(e);
 
+    if (PHOTO_EDITOR_V2 && pendingText) {
+      e.stopPropagation();
+      handleCommitPendingText();
+      return;
+    }
+
     if (tool === 'text') {
       if (annotations.length >= MAX_ANNOTATIONS_PER_PHOTO) return;
       setSelectedIndex(null);
@@ -852,6 +1284,7 @@ export function PhotoEditorModal({
       if (annotations.length >= MAX_ANNOTATIONS_PER_PHOTO) return;
       setSelectedIndex(null);
       setPendingText(null);
+      lastPointerRef.current = pt;
       e.currentTarget.setPointerCapture(e.pointerId);
       annDragRef.current = {
         type: 'draw-arrow',
@@ -875,6 +1308,7 @@ export function PhotoEditorModal({
     setPendingText(null);
     const hit = hitTestAnnotations(pt.x, pt.y, pt.width, pt.height);
     if (!hit) {
+      lastTextTapRef.current = null;
       setSelectedIndex(null);
       return;
     }
@@ -882,6 +1316,40 @@ export function PhotoEditorModal({
     setSelectedIndex(hit.index);
     const target = annotations[hit.index];
     syncToolbarFromAnnotation(target);
+
+    if (PHOTO_EDITOR_V2 && target.type === 'text') {
+      const now = Date.now();
+      const lastTap = lastTextTapRef.current;
+      if (
+        lastTap &&
+        lastTap.index === hit.index &&
+        now - lastTap.time <= 400 &&
+        Math.hypot(
+          (pt.x - lastTap.x) * pt.width,
+          (pt.y - lastTap.y) * pt.height
+        ) <= 24
+      ) {
+        lastTextTapRef.current = null;
+        annDragRef.current = null;
+        setPendingText({
+          x: target.x,
+          y: target.y,
+          text: target.text,
+          editIndex: hit.index,
+        });
+        return;
+      }
+      lastTextTapRef.current = {
+        index: hit.index,
+        time: now,
+        x: pt.x,
+        y: pt.y,
+      };
+    } else {
+      lastTextTapRef.current = null;
+    }
+
+    lastPointerRef.current = pt;
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (target.type === 'arrow') {
@@ -918,14 +1386,26 @@ export function PhotoEditorModal({
     const drag = annDragRef.current;
     if (!drag) return;
     const pt = getRelativePoint(e);
+    lastPointerRef.current = pt;
 
     if (drag.type === 'draw-arrow') {
+      const useStraight = PHOTO_EDITOR_V2 && (straightArrow || e.shiftKey);
+      const endPt = useStraight
+        ? snapArrowEndpoint45(
+            drag.startX,
+            drag.startY,
+            pt.x,
+            pt.y,
+            pt.width,
+            pt.height
+          )
+        : { x: pt.x, y: pt.y };
       setDraftArrow({
         type: 'arrow',
         x1: drag.startX,
         y1: drag.startY,
-        x2: pt.x,
-        y2: pt.y,
+        x2: endPt.x,
+        y2: endPt.y,
         color: annColor,
         width: arrowThickness / 1000,
         double: doubleArrow,
@@ -938,14 +1418,20 @@ export function PhotoEditorModal({
         pushUndoSnapshot(annotations);
         drag.snapshotPushed = true;
       }
+      const useStraight = PHOTO_EDITOR_V2 && (straightArrow || e.shiftKey);
       setParams((prev) => {
         const list = prev.annotations ?? [];
         const target = list[drag.index];
         if (!target || target.type !== 'arrow') return prev;
+        const fixedX = drag.end === 'start' ? target.x2 : target.x1;
+        const fixedY = drag.end === 'start' ? target.y2 : target.y1;
+        const nextPt = useStraight
+          ? snapArrowEndpoint45(fixedX, fixedY, pt.x, pt.y, pt.width, pt.height)
+          : { x: pt.x, y: pt.y };
         const updated: ArrowAnnotation =
           drag.end === 'start'
-            ? { ...target, x1: pt.x, y1: pt.y }
-            : { ...target, x2: pt.x, y2: pt.y };
+            ? { ...target, x1: nextPt.x, y1: nextPt.y }
+            : { ...target, x2: nextPt.x, y2: nextPt.y };
         return {
           ...prev,
           annotations: list.map((item, idx) =>
@@ -968,8 +1454,33 @@ export function PhotoEditorModal({
       const maxX = Math.max(drag.orig.x1, drag.orig.x2);
       const minY = Math.min(drag.orig.y1, drag.orig.y2);
       const maxY = Math.max(drag.orig.y1, drag.orig.y2);
-      const clampedDx = Math.max(-minX, Math.min(1 - maxX, dx));
-      const clampedDy = Math.max(-minY, Math.min(1 - maxY, dy));
+
+      let snapDx = 0;
+      let snapDy = 0;
+      if (PHOTO_EDITOR_V2 && !e.altKey) {
+        const ctx = canvasRef.current?.getContext('2d') ?? null;
+        const { width: pw, height: ph } = previewDimsRef.current;
+        const rawMoved: ArrowAnnotation = {
+          ...drag.orig,
+          x1: drag.orig.x1 + dx,
+          y1: drag.orig.y1 + dy,
+          x2: drag.orig.x2 + dx,
+          y2: drag.orig.y2 + dy,
+        };
+        const rawBounds = getAnnotationBounds(rawMoved, ctx, pw, ph);
+        const otherBounds = annotations
+          .filter((_, idx) => idx !== drag.index)
+          .map((ann) => getAnnotationBounds(ann, ctx, pw, ph));
+        const res = computeSmartSnap(rawBounds, otherBounds, pt.width, pt.height);
+        snapDx = res.snapDx;
+        snapDy = res.snapDy;
+        setSnapGuides(res.guides);
+      } else if (PHOTO_EDITOR_V2) {
+        setSnapGuides(EMPTY_SNAP_GUIDES);
+      }
+
+      const clampedDx = Math.max(-minX, Math.min(1 - maxX, dx + snapDx));
+      const clampedDy = Math.max(-minY, Math.min(1 - maxY, dy + snapDy));
 
       setParams((prev) => {
         const list = prev.annotations ?? [];
@@ -1001,8 +1512,31 @@ export function PhotoEditorModal({
         pushUndoSnapshot(annotations);
         drag.snapshotPushed = true;
       }
-      const nextX = clamp01(drag.orig.x + dx);
-      const nextY = clamp01(drag.orig.y + dy);
+
+      let snapDx = 0;
+      let snapDy = 0;
+      if (PHOTO_EDITOR_V2 && !e.altKey) {
+        const ctx = canvasRef.current?.getContext('2d') ?? null;
+        const { width: pw, height: ph } = previewDimsRef.current;
+        const rawMoved: TextAnnotation = {
+          ...drag.orig,
+          x: drag.orig.x + dx,
+          y: drag.orig.y + dy,
+        };
+        const rawBounds = getAnnotationBounds(rawMoved, ctx, pw, ph);
+        const otherBounds = annotations
+          .filter((_, idx) => idx !== drag.index)
+          .map((ann) => getAnnotationBounds(ann, ctx, pw, ph));
+        const res = computeSmartSnap(rawBounds, otherBounds, pt.width, pt.height);
+        snapDx = res.snapDx;
+        snapDy = res.snapDy;
+        setSnapGuides(res.guides);
+      } else if (PHOTO_EDITOR_V2) {
+        setSnapGuides(EMPTY_SNAP_GUIDES);
+      }
+
+      const nextX = clamp01(drag.orig.x + dx + snapDx);
+      const nextY = clamp01(drag.orig.y + dy + snapDy);
 
       setParams((prev) => {
         const list = prev.annotations ?? [];
@@ -1027,6 +1561,10 @@ export function PhotoEditorModal({
       // ignore
     }
     annDragRef.current = null;
+    lastPointerRef.current = null;
+    if (PHOTO_EDITOR_V2) {
+      setSnapGuides(EMPTY_SNAP_GUIDES);
+    }
 
     if (drag.type === 'draw-arrow' && draftArrow) {
       const dist = Math.hypot(
@@ -1046,6 +1584,31 @@ export function PhotoEditorModal({
   function handleCommitPendingText() {
     if (!pendingText) return;
     const trimmed = pendingText.text.trim();
+    if (PHOTO_EDITOR_V2 && pendingText.editIndex !== undefined) {
+      const editIdx = pendingText.editIndex;
+      if (!trimmed) {
+        setPendingText(null);
+        return;
+      }
+      setAnnotationsWithUndo((prev) =>
+        prev.map((item, i) =>
+          i === editIdx && item.type === 'text'
+            ? {
+                ...item,
+                text: trimmed,
+                color: annColor,
+                size: textSizePct / 100,
+                rotate: textRotate,
+                outline: textOutline,
+              }
+            : item
+        )
+      );
+      setSelectedIndex(editIdx);
+      setPendingText(null);
+      return;
+    }
+
     if (!trimmed) {
       setPendingText(null);
       return;
@@ -1228,9 +1791,52 @@ export function PhotoEditorModal({
 
   function handleSaveClick() {
     if (saving) return;
+    let paramsToSave = params;
+    if (PHOTO_EDITOR_V2 && pendingText) {
+      const trimmed = pendingText.text.trim();
+      if (trimmed) {
+        const current = params.annotations ?? [];
+        if (pendingText.editIndex !== undefined) {
+          const editIdx = pendingText.editIndex;
+          paramsToSave = {
+            ...params,
+            annotations: current.map((item, i) =>
+              i === editIdx && item.type === 'text'
+                ? {
+                    ...item,
+                    text: trimmed,
+                    color: annColor,
+                    size: textSizePct / 100,
+                    rotate: textRotate,
+                    outline: textOutline,
+                  }
+                : item
+            ),
+          };
+        } else if (current.length < MAX_ANNOTATIONS_PER_PHOTO) {
+          paramsToSave = {
+            ...params,
+            annotations: [
+              ...current,
+              {
+                type: 'text',
+                x: pendingText.x,
+                y: pendingText.y,
+                text: trimmed,
+                color: annColor,
+                size: textSizePct / 100,
+                rotate: textRotate,
+                outline: textOutline,
+              },
+            ],
+          };
+        }
+      }
+      setPendingText(null);
+    }
     setSaving(true);
     requestAnimationFrame(() => {
-      onSave(normalizePhotoParams(params));
+      onSave(normalizePhotoParams(paramsToSave));
     });
   }
 
@@ -1274,9 +1880,14 @@ export function PhotoEditorModal({
               role="tab"
               aria-selected={activeMode === 'adjust'}
               onClick={() => {
+                if (PHOTO_EDITOR_V2 && pendingText) {
+                  handleCommitPendingText();
+                } else {
+                  setPendingText(null);
+                }
                 setEditorMode('adjust');
-                setPendingText(null);
                 setDraftArrow(null);
+                if (PHOTO_EDITOR_V2) setSnapGuides(EMPTY_SNAP_GUIDES);
               }}
               className={`min-h-[34px] rounded-md px-3 py-1 text-sm font-semibold transition-colors whitespace-nowrap ${
                 activeMode === 'adjust'
@@ -1317,11 +1928,30 @@ export function PhotoEditorModal({
         </button>
       </div>
 
+      {/* Main editor workspace (V2: fixed left panel on >=700px / reserved bottom panel on <700px) */}
+      <div
+        className={
+          PHOTO_EDITOR_V2
+            ? 'flex min-h-0 flex-1 flex-col min-[700px]:flex-row'
+            : 'contents'
+        }
+      >
       {/* Canvas preview area */}
       <div
         ref={stageRef}
-        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-gray-950 ${
-          ENABLE_BRIGHTNESS ? 'min-h-[40dvh]' : ''
+        onPointerDown={(e) => {
+          if (PHOTO_EDITOR_V2 && activeMode === 'annotate' && pendingText) {
+            if (textBoxRef.current && !textBoxRef.current.contains(e.target as Node)) {
+              handleCommitPendingText();
+            }
+          }
+        }}
+        className={`relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-gray-950 ${
+          PHOTO_EDITOR_V2
+            ? 'order-1 min-[700px]:order-2'
+            : ENABLE_BRIGHTNESS
+              ? 'min-h-[40dvh]'
+              : ''
         } ${ENABLE_FREE_CROP ? 'p-4 sm:p-6' : 'p-3 sm:p-5'}`}
       >
         <div
@@ -1549,12 +2179,81 @@ export function PhotoEditorModal({
               }`}
             />
           )}
+
+          {/* V2 Smart Alignment Guide Lines (editor overlay only, never rendered to canvas/saved JPEG) */}
+          {PHOTO_EDITOR_V2 && activeMode === 'annotate' && (
+            <>
+              {snapGuides.x.map((gx, i) => (
+                <div
+                  key={`vg-${i}`}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-[#FF2EC4] shadow-[0_0_2px_rgba(0,0,0,0.65)]"
+                  style={{ left: `${gx * 100}%` }}
+                />
+              ))}
+              {snapGuides.y.map((gy, i) => (
+                <div
+                  key={`hg-${i}`}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-0 right-0 z-10 h-px bg-[#FF2EC4] shadow-[0_0_2px_rgba(0,0,0,0.65)]"
+                  style={{ top: `${gy * 100}%` }}
+                />
+              ))}
+            </>
+          )}
         </div>
 
-        {/* Inline text entry box when user taps canvas in Text tool */}
+        {/* Inline text entry box when user taps canvas in Text tool (or edits text in V2) */}
         {activeMode === 'annotate' && pendingText && (
-          <div className="absolute bottom-3 left-3 right-3 z-20 mx-auto max-w-md rounded-xl border border-gray-700 bg-gray-900/95 p-2.5 shadow-xl backdrop-blur-sm">
-            {DISABLE_FIELD_MEMORY ? (
+          <div
+            ref={textBoxRef}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute bottom-3 left-3 right-3 z-20 mx-auto max-w-md rounded-xl border border-gray-700 bg-gray-900/95 p-2.5 shadow-xl backdrop-blur-sm"
+          >
+            {PHOTO_EDITOR_V2 ? (
+              <div className="space-y-1.5">
+                <div className="flex items-end gap-2">
+                  <textarea
+                    {...(DISABLE_FIELD_MEMORY ? getForgetfulInputAttrs('ann_txt') : {})}
+                    ref={textAreaRef}
+                    rows={1}
+                    value={pendingText.text}
+                    onChange={(e) =>
+                      setPendingText((prev) =>
+                        prev ? { ...prev, text: e.target.value } : null
+                      )
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setPendingText(null);
+                      }
+                    }}
+                    placeholder="Type label text..."
+                    className="min-w-0 flex-1 min-h-[42px] max-h-[200px] resize-none overflow-y-auto rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-base leading-snug text-white placeholder:text-gray-400 focus:border-blue-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPendingText(null)}
+                    className="min-h-[42px] shrink-0 rounded-lg bg-gray-800 px-3 py-1.5 text-sm font-medium text-gray-300 hover:bg-gray-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCommitPendingText}
+                    disabled={!pendingText.text.trim()}
+                    className="min-h-[42px] shrink-0 rounded-lg bg-[#1F3A8A] px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-[#1a3175] disabled:opacity-50"
+                  >
+                    Done
+                  </button>
+                </div>
+                <p className="text-[11px] text-gray-400">
+                  Enter for new line · Esc to cancel
+                </p>
+              </div>
+            ) : DISABLE_FIELD_MEMORY ? (
               <div className="flex items-center gap-2">
                 <input
                   {...getForgetfulInputAttrs('ann_txt')}
@@ -1631,49 +2330,120 @@ export function PhotoEditorModal({
         )}
       </div>
 
-      {/* Bottom Controls Drawer */}
-      <div
-        className={`shrink-0 border-t border-gray-800 bg-gray-900 px-4 py-3.5 ${
-          ENABLE_BRIGHTNESS
-            ? 'max-h-[calc(60dvh-3.5rem)] overflow-y-auto overscroll-contain'
-            : ''
-        }`}
+      {/* Controls Drawer (V2: fixed 280px left panel on >=700px, reserved-height bottom panel on <700px) */}
+      <aside
+        ref={panelRef}
+        className={
+          PHOTO_EDITOR_V2
+            ? `order-2 min-[700px]:order-1 shrink-0 flex flex-col overflow-hidden h-[min(228px,36dvh)] min-[700px]:h-full min-[700px]:w-[280px] ${
+                panelCollapsed
+                  ? 'bg-gray-950'
+                  : 'border-t border-gray-800 min-[700px]:border-t-0 min-[700px]:border-r bg-gray-900/95 backdrop-blur-md'
+              }`
+            : `shrink-0 border-t border-gray-800 bg-gray-900 px-4 py-3.5 ${
+                ENABLE_BRIGHTNESS
+                  ? 'max-h-[calc(60dvh-3.5rem)] overflow-y-auto overscroll-contain'
+                  : ''
+              }`
+        }
       >
+        {PHOTO_EDITOR_V2 && (
+          <div
+            className={`flex h-10 shrink-0 items-center justify-between px-3.5 ${
+              panelCollapsed ? '' : 'border-b border-gray-800/80'
+            }`}
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+              {panelCollapsed
+                ? ''
+                : activeMode === 'adjust'
+                  ? 'Adjust tools'
+                  : 'Annotate tools'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPanelCollapsed((prev) => !prev)}
+              aria-expanded={!panelCollapsed}
+              className="inline-flex items-center gap-1.5 rounded-full border border-gray-700 bg-gray-800/90 px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-gray-700"
+            >
+              {panelCollapsed ? (
+                <>
+                  <PanelLeftOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Show tools</span>
+                </>
+              ) : (
+                <>
+                  <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Hide</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {(!PHOTO_EDITOR_V2 || !panelCollapsed) && (
+          <div
+            className={
+              PHOTO_EDITOR_V2
+                ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5'
+                : ''
+            }
+          >
         {activeMode === 'adjust' ? (
-          <div className="mx-auto max-w-xl space-y-4">
+          <div className={PHOTO_EDITOR_V2 ? 'space-y-4' : 'mx-auto max-w-xl space-y-4'}>
             {/* Rotate & Crop Reset buttons */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            <div
+              className={
+                PHOTO_EDITOR_V2
+                  ? 'space-y-2'
+                  : 'flex flex-wrap items-center justify-between gap-2'
+              }
+            >
+              <div
+                className={
+                  PHOTO_EDITOR_V2
+                    ? 'grid grid-cols-2 gap-2'
+                    : 'flex items-center gap-2'
+                }
+              >
                 <button
                   type="button"
                   onClick={() => handleRotate(-90)}
-                  className="flex min-h-[42px] items-center gap-1.5 rounded-lg bg-gray-800 px-3 py-2 text-sm font-medium text-white hover:bg-gray-700 active:bg-gray-600"
+                  className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-gray-800 py-2 font-medium text-white hover:bg-gray-700 active:bg-gray-600 ${
+                    PHOTO_EDITOR_V2 ? 'px-2 text-xs' : 'px-3 text-sm'
+                  }`}
                 >
-                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  <RotateCcw className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Rotate left</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleRotate(90)}
-                  className="flex min-h-[42px] items-center gap-1.5 rounded-lg bg-gray-800 px-3 py-2 text-sm font-medium text-white hover:bg-gray-700 active:bg-gray-600"
+                  className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-gray-800 py-2 font-medium text-white hover:bg-gray-700 active:bg-gray-600 ${
+                    PHOTO_EDITOR_V2 ? 'px-2 text-xs' : 'px-3 text-sm'
+                  }`}
                 >
-                  <RotateCw className="h-4 w-4" aria-hidden="true" />
+                  <RotateCw className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Rotate right</span>
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
-                <span className="hidden items-center gap-1 text-xs text-gray-400 sm:inline-flex">
-                  <Crop className="h-3.5 w-3.5" aria-hidden="true" />
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`items-center gap-1 text-xs text-gray-400 ${
+                    PHOTO_EDITOR_V2 ? 'inline-flex' : 'hidden sm:inline-flex'
+                  }`}
+                >
+                  <Crop className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   {ENABLE_FREE_CROP
-                    ? 'Drag the corners to crop'
+                    ? 'Drag corners to crop'
                     : 'Drag image to crop'}
                 </span>
                 <button
                   type="button"
                   onClick={handleResetCrop}
                   disabled={!canReset}
-                  className="flex min-h-[42px] items-center gap-1.5 rounded-lg bg-gray-800 px-3 py-2 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-40"
+                  className="flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg bg-gray-800 px-3 py-2 text-xs sm:text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-40"
                 >
                   <Undo2 className="h-4 w-4" aria-hidden="true" />
                   <span>Reset</span>
@@ -1774,39 +2544,63 @@ export function PhotoEditorModal({
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-xl space-y-3">
+          <div className={PHOTO_EDITOR_V2 ? 'space-y-3' : 'mx-auto max-w-xl space-y-3'}>
             {/* Tool selector row + Undo / Delete */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+            <div
+              className={
+                PHOTO_EDITOR_V2
+                  ? 'space-y-2'
+                  : 'flex flex-wrap items-center justify-between gap-2'
+              }
+            >
+              <div
+                className={
+                  PHOTO_EDITOR_V2
+                    ? 'grid grid-cols-3 gap-1.5'
+                    : 'flex items-center gap-1.5'
+                }
+              >
                 <button
                   type="button"
                   onClick={() => {
+                    if (PHOTO_EDITOR_V2 && pendingText) {
+                      handleCommitPendingText();
+                    } else {
+                      setPendingText(null);
+                    }
                     setTool('select');
-                    setPendingText(null);
                   }}
-                  className={`flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors whitespace-nowrap ${
                     tool === 'select'
-                      ? 'bg-[#00227A] text-white'
+                      ? PHOTO_EDITOR_V2
+                        ? 'bg-[#1F3A8A] text-white'
+                        : 'bg-[#00227A] text-white'
                       : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
                   }`}
                 >
-                  <MousePointer2 className="h-4 w-4" aria-hidden="true" />
+                  <MousePointer2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Select</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
+                    if (PHOTO_EDITOR_V2 && pendingText) {
+                      handleCommitPendingText();
+                    } else {
+                      setPendingText(null);
+                    }
                     setTool('arrow');
-                    setPendingText(null);
                   }}
                   disabled={atAnnotationLimit}
-                  className={`flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 whitespace-nowrap ${
+                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 whitespace-nowrap ${
                     tool === 'arrow'
-                      ? 'bg-[#00227A] text-white'
+                      ? PHOTO_EDITOR_V2
+                        ? 'bg-[#1F3A8A] text-white'
+                        : 'bg-[#00227A] text-white'
                       : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
                   }`}
                 >
-                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                  <ArrowUpRight className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Arrow</span>
                 </button>
                 <button
@@ -1816,23 +2610,50 @@ export function PhotoEditorModal({
                     setSelectedIndex(null);
                   }}
                   disabled={atAnnotationLimit}
-                  className={`flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 whitespace-nowrap ${
+                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 whitespace-nowrap ${
                     tool === 'text'
-                      ? 'bg-[#00227A] text-white'
+                      ? PHOTO_EDITOR_V2
+                        ? 'bg-[#1F3A8A] text-white'
+                        : 'bg-[#00227A] text-white'
                       : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
                   }`}
                 >
-                  <Type className="h-4 w-4" aria-hidden="true" />
+                  <Type className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Text</span>
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              {/* V2 Straight 45° lock toggle near the Arrow tool (for touch screens / no keyboard) */}
+              {PHOTO_EDITOR_V2 && showArrowControls && (
+                <button
+                  type="button"
+                  aria-pressed={straightArrow}
+                  onClick={() => setStraightArrow((prev) => !prev)}
+                  className={`flex w-full min-h-[36px] items-center justify-between rounded-lg border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    straightArrow
+                      ? 'border-blue-400 bg-[#1F3A8A] text-white'
+                      : 'border-gray-700 bg-gray-800 text-gray-200 hover:bg-gray-700'
+                  }`}
+                >
+                  <span>Straight (45° / Shift)</span>
+                  <span className="text-[11px] font-semibold">
+                    {straightArrow ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
+
+              <div
+                className={
+                  PHOTO_EDITOR_V2
+                    ? 'grid grid-cols-2 gap-1.5'
+                    : 'flex items-center gap-1.5'
+                }
+              >
                 <button
                   type="button"
                   onClick={handleUndo}
                   disabled={undoStack.length === 0}
-                  className="flex min-h-[40px] items-center gap-1 rounded-lg bg-gray-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-40 whitespace-nowrap"
+                  className="flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-gray-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-40 whitespace-nowrap"
                 >
                   <Undo2 className="h-4 w-4" aria-hidden="true" />
                   <span>Undo</span>
@@ -1841,7 +2662,7 @@ export function PhotoEditorModal({
                   type="button"
                   onClick={handleDeleteSelected}
                   disabled={selectedIndex === null}
-                  className="flex min-h-[40px] items-center gap-1 rounded-full bg-[#ff3b30] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[#e0352b] disabled:opacity-40 whitespace-nowrap"
+                  className="flex min-h-[40px] items-center justify-center gap-1 rounded-full bg-[#ff3b30] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[#e0352b] disabled:opacity-40 whitespace-nowrap"
                 >
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                   <span>Delete</span>
@@ -1858,10 +2679,14 @@ export function PhotoEditorModal({
                     ? selectedAnn
                       ? selectedAnn.type === 'arrow'
                         ? 'Drag arrow to move or drag round end handles.'
-                        : 'Drag label to move or adjust below.'
+                        : PHOTO_EDITOR_V2
+                          ? 'Drag to move, double-tap to edit text.'
+                          : 'Drag label to move or adjust below.'
                       : 'Tap an annotation to select and move it.'
                     : tool === 'arrow'
-                      ? 'Drag on the photo from start to end.'
+                      ? PHOTO_EDITOR_V2
+                        ? 'Drag from start to end. Hold Shift for 45°.'
+                        : 'Drag on the photo from start to end.'
                       : 'Tap on the photo to place text.'}
               </span>
               <span className="tabular-nums shrink-0 ml-2">
@@ -1966,7 +2791,13 @@ export function PhotoEditorModal({
 
             {/* Text size slider + rotation buttons (0, 90, -90) */}
             {showTextControls && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto] sm:items-center">
+              <div
+                className={
+                  PHOTO_EDITOR_V2
+                    ? 'grid grid-cols-1 gap-3'
+                    : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto] sm:items-center'
+                }
+              >
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
                     <label htmlFor="ann-text-size" className="font-medium text-gray-300">
@@ -1988,29 +2819,36 @@ export function PhotoEditorModal({
                   />
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center justify-between gap-1.5">
                   <span className="text-xs font-medium text-gray-300 mr-1">
                     Rotate
                   </span>
-                  {([0, 90, -90] as const).map((deg) => (
-                    <button
-                      key={deg}
-                      type="button"
-                      onClick={() => handleTextRotateSelect(deg)}
-                      className={`min-h-[36px] min-w-[44px] rounded-lg px-2.5 py-1 text-xs font-semibold tabular-nums transition-colors ${
-                        textRotate === deg
-                          ? 'bg-[#00227A] text-white'
-                          : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
-                      }`}
-                    >
-                      {deg}°
-                    </button>
-                  ))}
+                  <div className="flex items-center gap-1.5">
+                    {([0, 90, -90] as const).map((deg) => (
+                      <button
+                        key={deg}
+                        type="button"
+                        onClick={() => handleTextRotateSelect(deg)}
+                        className={`min-h-[36px] min-w-[44px] rounded-lg px-2.5 py-1 text-xs font-semibold tabular-nums transition-colors ${
+                          textRotate === deg
+                            ? PHOTO_EDITOR_V2
+                              ? 'bg-[#1F3A8A] text-white'
+                              : 'bg-[#00227A] text-white'
+                            : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
+                        }`}
+                      >
+                        {deg}°
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
           </div>
         )}
+          </div>
+        )}
+      </aside>
       </div>
 
       {/* Confirmation dialog before rotating/cropping clears annotations */}
