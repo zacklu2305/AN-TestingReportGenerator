@@ -694,8 +694,8 @@ export function ListScreen({
                 className="h-[22px] min-[769px]:h-[28px] w-auto object-contain shrink-0"
               />
             )}
-            <h1 className="truncate text-[16px] sm:text-[17px] font-semibold tracking-[-0.01em] text-[#1d1d1f] whitespace-nowrap">
-              Testing Report
+            <h1 className="truncate text-[19px] min-[769px]:text-[25px] leading-[1.15] font-semibold tracking-[-0.02em] text-[#1d1d1f] whitespace-nowrap">
+              Testing Report Generator
             </h1>
           </div>
 
