@@ -6,6 +6,7 @@ import {
 } from 'react';
 import {
   ArrowUpRight,
+  Copy,
   Crop,
   MousePointer2,
   PanelLeftClose,
@@ -46,6 +47,14 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 
 export const PHOTO_EDITOR_V2 = true;
+export const EDITOR_COPY_PASTE = true;
+export const ARROW_DEFAULT_BOTH = true;
+
+// Internal session clipboard shared across photos until the browser tab/page closes
+let editorClipboard: {
+  items: PhotoAnnotation[];
+  pasteCount: number;
+} | null = null;
 
 interface PhotoEditorModalProps {
   open: boolean;
@@ -330,6 +339,68 @@ function computeSmartSnap(
   };
 }
 
+function cloneAnnotation(ann: PhotoAnnotation): PhotoAnnotation {
+  return { ...ann };
+}
+
+function offsetAndClampAnnotation(
+  ann: PhotoAnnotation,
+  step: number,
+  boxW: number,
+  boxH: number,
+  ctx: CanvasRenderingContext2D | null,
+  previewW: number,
+  previewH: number
+): PhotoAnnotation {
+  const dx = (20 * step) / Math.max(1, boxW);
+  const dy = (20 * step) / Math.max(1, boxH);
+
+  if (ann.type === 'arrow') {
+    const nx1 = ann.x1 + dx;
+    const ny1 = ann.y1 + dy;
+    const nx2 = ann.x2 + dx;
+    const ny2 = ann.y2 + dy;
+
+    const minX = Math.min(nx1, nx2);
+    const maxX = Math.max(nx1, nx2);
+    const minY = Math.min(ny1, ny2);
+    const maxY = Math.max(ny1, ny2);
+
+    let shiftX = 0;
+    if (maxX > 1) shiftX = 1 - maxX;
+    if (minX + shiftX < 0) shiftX += -(minX + shiftX);
+
+    let shiftY = 0;
+    if (maxY > 1) shiftY = 1 - maxY;
+    if (minY + shiftY < 0) shiftY += -(minY + shiftY);
+
+    return {
+      ...ann,
+      x1: clamp01(nx1 + shiftX),
+      y1: clamp01(ny1 + shiftY),
+      x2: clamp01(nx2 + shiftX),
+      y2: clamp01(ny2 + shiftY),
+    };
+  }
+
+  const bounds = getAnnotationBounds(ann, ctx, previewW, previewH);
+  const halfW = Math.min(0.49, (bounds.right - bounds.left) / 2);
+  const halfH = Math.min(0.49, (bounds.bottom - bounds.top) / 2);
+
+  let cx = ann.x + dx;
+  let cy = ann.y + dy;
+  if (cx + halfW > 1) cx = 1 - halfW;
+  if (cx - halfW < 0) cx = halfW;
+  if (cy + halfH > 1) cy = 1 - halfH;
+  if (cy - halfH < 0) cy = halfH;
+
+  return {
+    ...ann,
+    x: clamp01(cx),
+    y: clamp01(cy),
+  };
+}
+
 export function PhotoEditorModal({
   open,
   sourceImage,
@@ -354,7 +425,7 @@ export function PhotoEditorModal({
   // Shared & tool-specific annotation defaults
   const [annColor, setAnnColor] = useState<string>(ANNOTATION_COLORS[0].hex);
   const [arrowThickness, setArrowThickness] = useState<number>(5); // 2..12, default 5
-  const [doubleArrow, setDoubleArrow] = useState<boolean>(false);
+  const [doubleArrow, setDoubleArrow] = useState<boolean>(ARROW_DEFAULT_BOTH);
   const [textSizePct, setTextSizePct] = useState<number>(4.5); // 2..12 (% of height)
   const [textRotate, setTextRotate] = useState<0 | 90 | -90>(0);
   const [textOutline, setTextOutline] = useState<boolean>(true);
@@ -418,6 +489,11 @@ export function PhotoEditorModal({
   const hasAnnotations = ENABLE_ANNOTATIONS && annotations.length > 0;
   const activeMode = ENABLE_ANNOTATIONS ? editorMode : 'adjust';
 
+  const annotationsRef = useRef<PhotoAnnotation[]>(annotations);
+  annotationsRef.current = annotations;
+  const selectedIndexRef = useRef<number | null>(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
+
   // Sync params whenever a new image or initialParams opens
   useEffect(() => {
     if (open) {
@@ -428,6 +504,7 @@ export function PhotoEditorModal({
       setSelectedIndex(null);
       setUndoStack([]);
       setDraftArrow(null);
+      setDoubleArrow(ARROW_DEFAULT_BOTH);
       setStraightArrow(false);
       setPanelCollapsed(false);
       setSnapGuides(EMPTY_SNAP_GUIDES);
@@ -435,6 +512,9 @@ export function PhotoEditorModal({
       setPendingClearAction(null);
       lastTextTapRef.current = null;
       lastPointerRef.current = null;
+      if (editorClipboard) {
+        editorClipboard.pasteCount = 0;
+      }
     }
   }, [open, sourceImage, initialParams]);
 
@@ -709,12 +789,71 @@ export function PhotoEditorModal({
     textOutline,
   ]);
 
-  // V2 keyboard handlers: Delete/Backspace to remove selected annotation, live Shift arrow snap, Alt clears guides
+  function getOverlayBoxSize() {
+    const rect = overlayRef.current?.getBoundingClientRect();
+    return {
+      width: Math.max(1, rect?.width || fittedBox?.w || previewDimsRef.current.width || 600),
+      height: Math.max(1, rect?.height || fittedBox?.h || previewDimsRef.current.height || 600),
+    };
+  }
+
+  function applyCopiedAnnotation(sourceAnn: PhotoAnnotation, step: number) {
+    const currentList = annotationsRef.current;
+    if (currentList.length >= MAX_ANNOTATIONS_PER_PHOTO) return;
+    const { width: boxW, height: boxH } = getOverlayBoxSize();
+    const ctx = canvasRef.current?.getContext('2d') ?? null;
+    const { width: pw, height: ph } = previewDimsRef.current;
+    const pasted = offsetAndClampAnnotation(
+      sourceAnn,
+      step,
+      boxW,
+      boxH,
+      ctx,
+      pw,
+      ph
+    );
+    const nextList = [...currentList, pasted];
+    annotationsRef.current = nextList;
+    const newIdx = nextList.length - 1;
+    selectedIndexRef.current = newIdx;
+    setUndoStack((stack) => [...stack.slice(-29), currentList]);
+    setParams((prev) => ({
+      ...prev,
+      annotations: [...(prev.annotations ?? []), pasted],
+    }));
+    setTool('select');
+    setSelectedIndex(newIdx);
+    setAnnColor(pasted.color);
+    if (pasted.type === 'arrow') {
+      setArrowThickness(
+        Math.max(2, Math.min(12, Math.round(pasted.width * 1000)))
+      );
+      setDoubleArrow(pasted.double);
+    } else if (pasted.type === 'text') {
+      setTextSizePct(
+        Math.max(2, Math.min(12, Math.round(pasted.size * 200) / 2))
+      );
+      setTextRotate(pasted.rotate);
+      setTextOutline(pasted.outline);
+    }
+  }
+
+  function handleDuplicateSelected() {
+    if (!EDITOR_COPY_PASTE) return;
+    const idx = selectedIndexRef.current;
+    const currentList = annotationsRef.current;
+    if (idx === null || idx < 0 || idx >= currentList.length) return;
+    applyCopiedAnnotation(currentList[idx], 1);
+  }
+
+  // V2 & Copy/Paste keyboard handlers
   useEffect(() => {
-    if (!open || !PHOTO_EDITOR_V2 || activeMode !== 'annotate') return;
+    if (!open || (!PHOTO_EDITOR_V2 && !EDITOR_COPY_PASTE)) {
+      return;
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') {
+      if (PHOTO_EDITOR_V2 && activeMode === 'annotate' && e.key === 'Shift') {
         const drag = annDragRef.current;
         const pt = lastPointerRef.current;
         if (drag && pt) {
@@ -768,27 +907,72 @@ export function PhotoEditorModal({
         return;
       }
 
-      if (e.key === 'Alt') {
+      if (PHOTO_EDITOR_V2 && activeMode === 'annotate' && e.key === 'Alt') {
         if (annDragRef.current) {
           setSnapGuides(EMPTY_SNAP_GUIDES);
         }
         return;
       }
 
+      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
+      const isTyping =
+        Boolean(pendingText) ||
+        activeTag === 'input' ||
+        activeTag === 'textarea' ||
+        activeTag === 'select';
+
       if (
+        EDITOR_COPY_PASTE &&
+        ENABLE_ANNOTATIONS &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !isTyping &&
+        !pendingClearAction
+      ) {
+        const key = e.key.toLowerCase();
+        if (key === 'c' && activeMode === 'annotate') {
+          const idx = selectedIndexRef.current;
+          const currentList = annotationsRef.current;
+          if (idx !== null && idx >= 0 && idx < currentList.length) {
+            e.preventDefault();
+            editorClipboard = {
+              items: [cloneAnnotation(currentList[idx])],
+              pasteCount: 0,
+            };
+          }
+          return;
+        }
+        if (key === 'v') {
+          if (editorClipboard && editorClipboard.items.length > 0) {
+            e.preventDefault();
+            if (activeMode !== 'annotate') {
+              setEditorMode('annotate');
+            }
+            editorClipboard.pasteCount += 1;
+            const step = editorClipboard.pasteCount;
+            applyCopiedAnnotation(editorClipboard.items[0], step);
+          }
+          return;
+        }
+        if (key === 'd' && activeMode === 'annotate') {
+          const idx = selectedIndexRef.current;
+          const currentList = annotationsRef.current;
+          if (idx !== null && idx >= 0 && idx < currentList.length) {
+            e.preventDefault();
+            applyCopiedAnnotation(currentList[idx], 1);
+          }
+          return;
+        }
+      }
+
+      if (
+        PHOTO_EDITOR_V2 &&
+        activeMode === 'annotate' &&
         (e.key === 'Delete' || e.key === 'Backspace') &&
-        !pendingText &&
+        !isTyping &&
         !pendingClearAction &&
         selectedIndex !== null
       ) {
-        const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
-        if (
-          activeTag === 'input' ||
-          activeTag === 'textarea' ||
-          activeTag === 'select'
-        ) {
-          return;
-        }
         e.preventDefault();
         const idxToRemove = selectedIndex;
         setParams((prev) => {
@@ -804,7 +988,7 @@ export function PhotoEditorModal({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') {
+      if (PHOTO_EDITOR_V2 && e.key === 'Shift') {
         const drag = annDragRef.current;
         const pt = lastPointerRef.current;
         if (drag && pt && !straightArrow) {
@@ -856,6 +1040,7 @@ export function PhotoEditorModal({
     annColor,
     arrowThickness,
     doubleArrow,
+    fittedBox,
   ]);
 
   if (!open || !sourceImage) return null;
@@ -1670,6 +1855,23 @@ export function PhotoEditorModal({
       selectedIndex !== null &&
       selectedAnn?.type === 'arrow'
     ) {
+      const idx = selectedIndex;
+      setAnnotationsWithUndo((prev) =>
+        prev.map((item, i) =>
+          i === idx && item.type === 'arrow' ? { ...item, double: next } : item
+        )
+      );
+    }
+  }
+
+  function handleArrowDoubleSet(next: boolean) {
+    setDoubleArrow(next);
+    if (
+      tool === 'select' &&
+      selectedIndex !== null &&
+      selectedAnn?.type === 'arrow'
+    ) {
+      if (selectedAnn.double === next) return;
       const idx = selectedIndex;
       setAnnotationsWithUndo((prev) =>
         prev.map((item, i) =>
@@ -2645,7 +2847,7 @@ export function PhotoEditorModal({
               <div
                 className={
                   PHOTO_EDITOR_V2
-                    ? 'grid grid-cols-2 gap-1.5'
+                    ? 'flex flex-wrap items-center gap-1.5'
                     : 'flex items-center gap-1.5'
                 }
               >
@@ -2653,18 +2855,37 @@ export function PhotoEditorModal({
                   type="button"
                   onClick={handleUndo}
                   disabled={undoStack.length === 0}
-                  className="flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-gray-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-40 whitespace-nowrap"
+                  className={`flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-gray-800 py-1.5 font-medium text-white hover:bg-gray-700 disabled:opacity-40 whitespace-nowrap ${
+                    PHOTO_EDITOR_V2 ? 'flex-1 px-2.5 text-xs' : 'px-3 text-sm'
+                  }`}
                 >
-                  <Undo2 className="h-4 w-4" aria-hidden="true" />
+                  <Undo2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>Undo</span>
                 </button>
+                {EDITOR_COPY_PASTE && (
+                  <button
+                    type="button"
+                    onClick={handleDuplicateSelected}
+                    disabled={selectedIndex === null || atAnnotationLimit}
+                    className={`flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-gray-800 py-1.5 font-medium text-white hover:bg-gray-700 disabled:opacity-40 whitespace-nowrap ${
+                      PHOTO_EDITOR_V2 ? 'flex-1 px-2.5 text-xs' : 'px-3 text-sm'
+                    }`}
+                  >
+                    <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Duplicate</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleDeleteSelected}
                   disabled={selectedIndex === null}
-                  className="flex min-h-[40px] items-center justify-center gap-1 rounded-full bg-[#ff3b30] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[#e0352b] disabled:opacity-40 whitespace-nowrap"
+                  className={`flex min-h-[40px] items-center justify-center gap-1 rounded-full bg-[#ff3b30] py-1.5 font-medium text-white hover:bg-[#e0352b] disabled:opacity-40 whitespace-nowrap ${
+                    PHOTO_EDITOR_V2
+                      ? 'flex-1 px-2.5 text-xs'
+                      : 'px-3.5 text-[13px]'
+                  }`}
                 >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>Delete</span>
                 </button>
               </div>
@@ -2721,25 +2942,62 @@ export function PhotoEditorModal({
                   </div>
                 </div>
 
-                {/* Arrow: Double arrow toggle */}
-                {showArrowControls && (
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={doubleArrow}
-                    onClick={handleDoubleArrowToggle}
-                    className={`flex min-h-[36px] items-center gap-2 rounded-lg border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                      doubleArrow
-                        ? 'border-blue-400 bg-[#00227A] text-white'
-                        : 'border-gray-700 bg-gray-800 text-gray-200 hover:bg-gray-700'
-                    }`}
-                  >
-                    <span>Double arrow</span>
-                    <span className="text-[11px] font-semibold">
-                      {doubleArrow ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                )}
+                {/* Arrow: Both ends / One end choice (or legacy Double arrow toggle when ARROW_DEFAULT_BOTH is false) */}
+                {showArrowControls &&
+                  (ARROW_DEFAULT_BOTH ? (
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-gray-300 shrink-0">
+                        Heads
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Arrowhead ends"
+                        className="inline-grid grid-cols-2 rounded-lg border border-gray-700 bg-gray-800 p-0.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={doubleArrow}
+                          onClick={() => handleArrowDoubleSet(true)}
+                          className={`min-h-[32px] rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                            doubleArrow
+                              ? 'bg-[#1F3A8A] text-white'
+                              : 'text-gray-300 hover:text-white'
+                          }`}
+                        >
+                          Both ends
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={!doubleArrow}
+                          onClick={() => handleArrowDoubleSet(false)}
+                          className={`min-h-[32px] rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                            !doubleArrow
+                              ? 'bg-[#1F3A8A] text-white'
+                              : 'text-gray-300 hover:text-white'
+                          }`}
+                        >
+                          One end
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={doubleArrow}
+                      onClick={handleDoubleArrowToggle}
+                      className={`flex min-h-[36px] items-center gap-2 rounded-lg border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        doubleArrow
+                          ? 'border-blue-400 bg-[#00227A] text-white'
+                          : 'border-gray-700 bg-gray-800 text-gray-200 hover:bg-gray-700'
+                      }`}
+                    >
+                      <span>Double arrow</span>
+                      <span className="text-[11px] font-semibold">
+                        {doubleArrow ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  ))}
 
                 {/* Text: Outline toggle */}
                 {showTextControls && (
