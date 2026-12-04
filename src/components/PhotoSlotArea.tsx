@@ -24,11 +24,13 @@ import {
 import type { PhotoItem, PhotoParams } from '../types';
 import {
   DEFAULT_PHOTO_PARAMS,
+  PHOTO_RESIZE_ON_UPLOAD,
   buildEditedJpegBase64,
   buildOriginalJpegBase64,
+  estimateBase64ByteSize,
   loadImageFromDataUrl,
-  loadImageFromFile,
   normalizePhotoParams,
+  prepareNewPhotoFile,
 } from '../utils/imageProcessing';
 import type { PhotoThumbnailQueue } from '../utils/photoQueue';
 import { isPdfFile } from '../utils/pdfToImages';
@@ -153,7 +155,7 @@ export function PhotoSlotArea({
       const nextFile = pendingFilesRef.current.shift()!;
       pendingIndexRef.current += 1;
       try {
-        const img = await loadImageFromFile(nextFile);
+        const img = await prepareNewPhotoFile(nextFile);
         setEditorSession({
           mode: 'new',
           sourceImage: img,
@@ -272,18 +274,45 @@ export function PhotoSlotArea({
   function handleEditorSave(params: PhotoParams) {
     if (!editorSession) return;
     const currentEditor = editorSession;
-    const editedMaxSide = slot === 'SYSTEM' ? 2400 : 1600;
+    const editedMaxSide = PHOTO_RESIZE_ON_UPLOAD
+      ? 1600
+      : slot === 'SYSTEM'
+        ? 2400
+        : 1600;
 
     if (currentEditor.mode === 'new') {
       let originalBase64: string;
-      let editedResult: { base64: string; dataUrl: string };
+      let editedResult: {
+        base64: string;
+        dataUrl: string;
+        width: number;
+        height: number;
+        byteSize: number;
+      };
       try {
+        const srcW =
+          currentEditor.sourceImage.naturalWidth || currentEditor.sourceImage.width;
+        const srcH =
+          currentEditor.sourceImage.naturalHeight || currentEditor.sourceImage.height;
         originalBase64 = buildOriginalJpegBase64(currentEditor.sourceImage);
         editedResult = buildEditedJpegBase64(
           currentEditor.sourceImage,
           params,
           editedMaxSide
         );
+        if (PHOTO_RESIZE_ON_UPLOAD) {
+          const origSize = estimateBase64ByteSize(originalBase64);
+          if (
+            srcW <= 0 ||
+            srcH <= 0 ||
+            origSize <= 0 ||
+            editedResult.width <= 0 ||
+            editedResult.height <= 0 ||
+            editedResult.byteSize <= 0
+          ) {
+            throw new Error('Failed to process photo.');
+          }
+        }
       } catch (err) {
         onError(err instanceof Error ? err.message : 'Failed to process photo.');
         void openNextPendingFile();
@@ -306,6 +335,10 @@ export function PhotoSlotArea({
       void openNextPendingFile();
 
       // Send ONE savePhoto call immediately per photo
+      const saveStart = performance.now();
+      const origBytes = PHOTO_RESIZE_ON_UPLOAD
+        ? estimateBase64ByteSize(originalBase64)
+        : 0;
       apiSavePhoto(session, {
         reportNo,
         slot,
@@ -314,6 +347,11 @@ export function PhotoSlotArea({
         params,
       })
         .then((res) => {
+          if (PHOTO_RESIZE_ON_UPLOAD) {
+            console.log(
+              `[PhotoSave] new photo saved (slot=${slot}, orig=${Math.round(origBytes / 1024)}KB, edited=${Math.round(editedResult.byteSize / 1024)}KB) in ${Math.round(performance.now() - saveStart)} ms`
+            );
+          }
           const realId = res.photoId;
           if (!realId) {
             throw new Error('Server did not return a photoId.');
@@ -335,6 +373,11 @@ export function PhotoSlotArea({
           );
         })
         .catch((err) => {
+          if (PHOTO_RESIZE_ON_UPLOAD) {
+            console.log(
+              `[PhotoSave] new photo save failed (slot=${slot}) after ${Math.round(performance.now() - saveStart)} ms`
+            );
+          }
           onUpdateSlotPhotos(slot, (prev) => prev.filter((p) => p.id !== tempId));
           onError(err instanceof Error ? err.message : 'Failed to upload photo.');
         });
@@ -348,13 +391,27 @@ export function PhotoSlotArea({
       return;
     }
 
-    let editedResult: { base64: string; dataUrl: string };
+    let editedResult: {
+      base64: string;
+      dataUrl: string;
+      width: number;
+      height: number;
+      byteSize: number;
+    };
     try {
       editedResult = buildEditedJpegBase64(
         currentEditor.sourceImage,
         params,
         editedMaxSide
       );
+      if (
+        PHOTO_RESIZE_ON_UPLOAD &&
+        (editedResult.width <= 0 ||
+          editedResult.height <= 0 ||
+          editedResult.byteSize <= 0)
+      ) {
+        throw new Error('Failed to process photo.');
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to process photo.');
       setEditorSession(null);
@@ -372,6 +429,7 @@ export function PhotoSlotArea({
       )
     );
 
+    const saveStart = performance.now();
     apiSavePhoto(session, {
       reportNo,
       slot,
@@ -380,6 +438,11 @@ export function PhotoSlotArea({
       params,
     })
       .then(() => {
+        if (PHOTO_RESIZE_ON_UPLOAD) {
+          console.log(
+            `[PhotoSave] re-edited photo saved (slot=${slot}, photoId=${targetId}, edited=${Math.round(editedResult.byteSize / 1024)}KB, original omitted) in ${Math.round(performance.now() - saveStart)} ms`
+          );
+        }
         photoQueue.setCached(targetId, editedResult.dataUrl);
         setThumbUrls((prev) => ({ ...prev, [targetId]: editedResult.dataUrl }));
         onUpdateSlotPhotos(slot, (prev) =>
@@ -397,6 +460,11 @@ export function PhotoSlotArea({
         );
       })
       .catch((err) => {
+        if (PHOTO_RESIZE_ON_UPLOAD) {
+          console.log(
+            `[PhotoSave] re-edited photo save failed (slot=${slot}, photoId=${targetId}) after ${Math.round(performance.now() - saveStart)} ms`
+          );
+        }
         onUpdateSlotPhotos(slot, (prev) =>
           prev.map((p) =>
             p.id === targetId

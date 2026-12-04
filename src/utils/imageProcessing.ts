@@ -7,6 +7,23 @@ import type {
   TextAnnotation,
 } from '../types';
 
+export const PHOTO_RESIZE_ON_UPLOAD = true;
+
+const UPLOAD_ORIGINAL_MAX_SIDE = 2000;
+const UPLOAD_ORIGINAL_JPEG_QUALITY = 0.85;
+const UPLOAD_EDITED_MAX_SIDE = 1600;
+const UPLOAD_EDITED_JPEG_QUALITY = 0.82;
+
+interface PreparedOriginalMeta {
+  base64: string;
+  width: number;
+  height: number;
+  byteSize: number;
+}
+
+const preparedOriginalCache = new WeakMap<HTMLImageElement, PreparedOriginalMeta>();
+const fallbackOriginalSet = new WeakSet<HTMLImageElement>();
+
 export const DEFAULT_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 
 export const DEFAULT_PHOTO_PARAMS: PhotoParams = {
@@ -173,6 +190,155 @@ export function loadImageFromFile(file: File): Promise<HTMLImageElement> {
     };
     img.src = url;
   });
+}
+
+export function estimateBase64ByteSize(base64: string): number {
+  if (!base64) return 0;
+  const clean = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+  if (!clean) return 0;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/**
+ * Single entry point where a NEW uploaded photo File becomes the working HTMLImageElement.
+ * When PHOTO_RESIZE_ON_UPLOAD is true and longest side > 2000 px, scales down preserving
+ * aspect ratio and EXIF orientation (never upscales) at JPEG quality 0.85, caching the
+ * exact base64 so editor, params, and uploaded original all match.
+ * On any failure or if the result is empty/invalid/larger than source, silently falls back
+ * to loading the unchanged file exactly as before.
+ */
+export async function prepareNewPhotoFile(file: File): Promise<HTMLImageElement> {
+  if (!PHOTO_RESIZE_ON_UPLOAD) {
+    return loadImageFromFile(file);
+  }
+
+  const t0 = performance.now();
+  let bitmap: ImageBitmap | null = null;
+  let decodedImg: HTMLImageElement | null = null;
+  let resizeCanvas: HTMLCanvasElement | null = null;
+
+  try {
+    let sourceDrawable: CanvasImageSource;
+    let srcW = 0;
+    let srcH = 0;
+
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file, {
+          imageOrientation: 'from-image',
+        });
+        sourceDrawable = bitmap;
+        srcW = bitmap.width;
+        srcH = bitmap.height;
+      } catch {
+        bitmap = null;
+      }
+    }
+
+    if (!bitmap) {
+      decodedImg = await loadImageFromFile(file);
+      sourceDrawable = decodedImg;
+      srcW = decodedImg.naturalWidth || decodedImg.width;
+      srcH = decodedImg.naturalHeight || decodedImg.height;
+    }
+
+    if (srcW <= 0 || srcH <= 0) {
+      throw new Error('INVALID_SOURCE_DIMENSIONS');
+    }
+
+    const longestSide = Math.max(srcW, srcH);
+    if (longestSide <= UPLOAD_ORIGINAL_MAX_SIDE) {
+      const workingImg = decodedImg ?? (await loadImageFromFile(file));
+      const w = workingImg.naturalWidth || workingImg.width;
+      const h = workingImg.naturalHeight || workingImg.height;
+      if (w <= 0 || h <= 0) {
+        throw new Error('INVALID_WORKING_DIMENSIONS');
+      }
+      console.log(
+        `[PhotoResize] original check (no resize needed): ${w}x${h}, ${Math.round(file.size / 1024)}KB in ${Math.round(performance.now() - t0)} ms`
+      );
+      return workingImg;
+    }
+
+    const scale = UPLOAD_ORIGINAL_MAX_SIDE / longestSide;
+    const outW = Math.max(1, Math.round(srcW * scale));
+    const outH = Math.max(1, Math.round(srcH * scale));
+
+    resizeCanvas = document.createElement('canvas');
+    resizeCanvas.width = outW;
+    resizeCanvas.height = outH;
+    const ctx = resizeCanvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('CANVAS_CONTEXT_UNAVAILABLE');
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sourceDrawable!, 0, 0, outW, outH);
+
+    const dataUrl = resizeCanvas.toDataURL('image/jpeg', UPLOAD_ORIGINAL_JPEG_QUALITY);
+    if (!dataUrl || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+      throw new Error('EMPTY_OR_INVALID_JPEG');
+    }
+
+    const base64 = stripDataUrlPrefix(dataUrl);
+    const byteSize = estimateBase64ByteSize(base64);
+    if (!base64 || byteSize <= 0) {
+      throw new Error('EMPTY_RESIZE_RESULT');
+    }
+
+    if (file.size > 0 && byteSize >= file.size) {
+      console.log(
+        `[PhotoResize] resized original (${Math.round(byteSize / 1024)}KB) >= source (${Math.round(file.size / 1024)}KB), using unchanged file in ${Math.round(performance.now() - t0)} ms`
+      );
+      const fallbackImg = decodedImg ?? (await loadImageFromFile(file));
+      fallbackOriginalSet.add(fallbackImg);
+      return fallbackImg;
+    }
+
+    const resizedImg = await loadImageFromDataUrl(dataUrl);
+    const finalW = resizedImg.naturalWidth || resizedImg.width;
+    const finalH = resizedImg.naturalHeight || resizedImg.height;
+    if (finalW <= 0 || finalH <= 0) {
+      throw new Error('INVALID_RESIZED_IMAGE');
+    }
+
+    preparedOriginalCache.set(resizedImg, {
+      base64,
+      width: finalW,
+      height: finalH,
+      byteSize,
+    });
+
+    console.log(
+      `[PhotoResize] original resize: ${srcW}x${srcH} -> ${finalW}x${finalH}, ${Math.round(file.size / 1024)}KB -> ${Math.round(byteSize / 1024)}KB (q=${UPLOAD_ORIGINAL_JPEG_QUALITY}) in ${Math.round(performance.now() - t0)} ms`
+    );
+    return resizedImg;
+  } catch (err) {
+    console.log(
+      `[PhotoResize] original resize fallback (${err instanceof Error ? err.message : 'error'}) in ${Math.round(performance.now() - t0)} ms`
+    );
+    const fallbackImg = decodedImg ?? (await loadImageFromFile(file));
+    fallbackOriginalSet.add(fallbackImg);
+    return fallbackImg;
+  } finally {
+    if (bitmap) {
+      try {
+        bitmap.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    if (resizeCanvas) {
+      resizeCanvas.width = 0;
+      resizeCanvas.height = 0;
+    }
+  }
 }
 
 function stripDataUrlPrefix(dataUrl: string): string {
@@ -527,14 +693,13 @@ export function renderRotatedCanvas(
   return canvas;
 }
 
-/**
- * Builds the untouched original JPEG with longest side <= 2400px, quality 0.9.
- * Returns base64 string WITHOUT the data:...;base64, prefix.
- */
-export function buildOriginalJpegBase64(img: HTMLImageElement): string {
+function renderOriginalJpegInternal(
+  img: HTMLImageElement,
+  maxSide: number,
+  quality: number
+): { base64: string; dataUrl: string; width: number; height: number; byteSize: number } {
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
-  const maxSide = 2400;
 
   let outW = srcW;
   let outH = srcH;
@@ -547,85 +712,202 @@ export function buildOriginalJpegBase64(img: HTMLImageElement): string {
   const canvas = document.createElement('canvas');
   canvas.width = outW;
   canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, outW, outH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, outW, outH);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, outW, outH);
+    }
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    const base64 = stripDataUrlPrefix(dataUrl);
+    return {
+      base64,
+      dataUrl,
+      width: outW,
+      height: outH,
+      byteSize: estimateBase64ByteSize(base64),
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-  return stripDataUrlPrefix(dataUrl);
 }
 
 /**
- * Builds the edited JPEG: rotate -> crop -> resize (longest side <= maxSide, default 1600px, 2400px for SYSTEM) ->
- * temperature -> sharpness (unsharp mask) -> annotations (drawn LAST so sharp & unfiltered) -> JPEG quality 0.85.
+ * Builds the untouched original JPEG.
+ * When PHOTO_RESIZE_ON_UPLOAD is true, reuses the cached <= 2000px Q=0.85 JPEG from
+ * prepareNewPhotoFile (or exports <= 2000px Q=0.85) with silent fallback to the legacy
+ * <= 2400px Q=0.9 export.
+ * Returns base64 string WITHOUT the data:...;base64, prefix.
+ */
+export function buildOriginalJpegBase64(img: HTMLImageElement): string {
+  if (!PHOTO_RESIZE_ON_UPLOAD || fallbackOriginalSet.has(img)) {
+    return renderOriginalJpegInternal(img, 2400, 0.9).base64;
+  }
+
+  const cached = preparedOriginalCache.get(img);
+  if (cached && cached.width > 0 && cached.height > 0 && cached.byteSize > 0 && cached.base64) {
+    console.log(
+      `[PhotoResize] original reused: ${cached.width}x${cached.height}, ${Math.round(cached.byteSize / 1024)}KB in 0 ms`
+    );
+    return cached.base64;
+  }
+
+  const t0 = performance.now();
+  try {
+    const res = renderOriginalJpegInternal(
+      img,
+      UPLOAD_ORIGINAL_MAX_SIDE,
+      UPLOAD_ORIGINAL_JPEG_QUALITY
+    );
+    if (
+      res.width > 0 &&
+      res.height > 0 &&
+      res.byteSize > 0 &&
+      res.dataUrl.startsWith('data:image/jpeg;base64,')
+    ) {
+      console.log(
+        `[PhotoResize] original export: ${res.width}x${res.height}, ${Math.round(res.byteSize / 1024)}KB (q=${UPLOAD_ORIGINAL_JPEG_QUALITY}) in ${Math.round(performance.now() - t0)} ms`
+      );
+      return res.base64;
+    }
+    console.log(
+      `[PhotoResize] original export invalid result, falling back in ${Math.round(performance.now() - t0)} ms`
+    );
+  } catch {
+    console.log(
+      `[PhotoResize] original export error, falling back in ${Math.round(performance.now() - t0)} ms`
+    );
+  }
+
+  return renderOriginalJpegInternal(img, 2400, 0.9).base64;
+}
+
+function renderEditedJpegInternal(
+  img: HTMLImageElement,
+  params: PhotoParams,
+  maxSide: number,
+  quality: number
+): { base64: string; dataUrl: string; width: number; height: number; byteSize: number } {
+  const normalized = normalizePhotoParams(params);
+  // First render full rotated canvas (capped safely at 3600px before crop to preserve crop detail)
+  const rotatedCanvas = renderRotatedCanvas(img, normalized.rotate, 3600);
+  try {
+    const rotW = rotatedCanvas.width;
+    const rotH = rotatedCanvas.height;
+
+    const cropX = Math.round(normalized.crop.x * rotW);
+    const cropY = Math.round(normalized.crop.y * rotH);
+    const cropW = Math.max(1, Math.round(normalized.crop.w * rotW));
+    const cropH = Math.max(1, Math.round(normalized.crop.h * rotH));
+
+    let outW = cropW;
+    let outH = cropH;
+    if (Math.max(cropW, cropH) > maxSide) {
+      const scale = maxSide / Math.max(cropW, cropH);
+      outW = Math.max(1, Math.round(cropW * scale));
+      outH = Math.max(1, Math.round(cropH * scale));
+    }
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    try {
+      const ctx = outCanvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(rotatedCanvas, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
+
+        const brightness = ENABLE_BRIGHTNESS ? normalized.brightness ?? 0 : 0;
+        if (brightness !== 0 || normalized.temperature !== 0 || normalized.sharpness > 0) {
+          const imageData = ctx.getImageData(0, 0, outW, outH);
+          applyTemperatureAndSharpness(
+            imageData,
+            normalized.temperature,
+            normalized.sharpness,
+            brightness
+          );
+          ctx.putImageData(imageData, 0, 0);
+        }
+
+        // Draw annotations LAST so they stay sharp and unfiltered
+        if (
+          ENABLE_ANNOTATIONS &&
+          Array.isArray(normalized.annotations) &&
+          normalized.annotations.length > 0
+        ) {
+          drawAnnotationsOnCanvas(ctx, outW, outH, normalized.annotations);
+        }
+      }
+
+      const dataUrl = outCanvas.toDataURL('image/jpeg', quality);
+      const base64 = stripDataUrlPrefix(dataUrl);
+      return {
+        base64,
+        dataUrl,
+        width: outW,
+        height: outH,
+        byteSize: estimateBase64ByteSize(base64),
+      };
+    } finally {
+      outCanvas.width = 0;
+      outCanvas.height = 0;
+    }
+  } finally {
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
+  }
+}
+
+/**
+ * Builds the edited JPEG: rotate -> crop -> resize (longest side <= maxSide, default 1600px, 2400px for SYSTEM when resize flag off) ->
+ * temperature -> sharpness (unsharp mask) -> annotations (drawn LAST so sharp & unfiltered) -> JPEG quality (0.82 when PHOTO_RESIZE_ON_UPLOAD is true, else 0.85).
  * Returns base64 WITHOUT prefix plus full dataUrl for immediate thumbnail rendering.
  */
 export function buildEditedJpegBase64(
   img: HTMLImageElement,
   params: PhotoParams,
-  maxSide = 1600
-): { base64: string; dataUrl: string } {
-  const normalized = normalizePhotoParams(params);
-  // First render full rotated canvas (capped safely at 3600px before crop to preserve crop detail)
-  const rotatedCanvas = renderRotatedCanvas(img, normalized.rotate, 3600);
-  const rotW = rotatedCanvas.width;
-  const rotH = rotatedCanvas.height;
-
-  const cropX = Math.round(normalized.crop.x * rotW);
-  const cropY = Math.round(normalized.crop.y * rotH);
-  const cropW = Math.max(1, Math.round(normalized.crop.w * rotW));
-  const cropH = Math.max(1, Math.round(normalized.crop.h * rotH));
-
-  let outW = cropW;
-  let outH = cropH;
-  if (Math.max(cropW, cropH) > maxSide) {
-    const scale = maxSide / Math.max(cropW, cropH);
-    outW = Math.max(1, Math.round(cropW * scale));
-    outH = Math.max(1, Math.round(cropH * scale));
+  maxSide = UPLOAD_EDITED_MAX_SIDE
+): { base64: string; dataUrl: string; width: number; height: number; byteSize: number } {
+  if (!PHOTO_RESIZE_ON_UPLOAD) {
+    return renderEditedJpegInternal(img, params, maxSide, 0.85);
   }
 
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outW;
-  outCanvas.height = outH;
-  const ctx = outCanvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, outW, outH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(rotatedCanvas, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
-
-    const brightness = ENABLE_BRIGHTNESS ? normalized.brightness ?? 0 : 0;
-    if (brightness !== 0 || normalized.temperature !== 0 || normalized.sharpness > 0) {
-      const imageData = ctx.getImageData(0, 0, outW, outH);
-      applyTemperatureAndSharpness(
-        imageData,
-        normalized.temperature,
-        normalized.sharpness,
-        brightness
-      );
-      ctx.putImageData(imageData, 0, 0);
-    }
-
-    // Draw annotations LAST so they stay sharp and unfiltered
+  const t0 = performance.now();
+  try {
+    const res = renderEditedJpegInternal(
+      img,
+      params,
+      maxSide,
+      UPLOAD_EDITED_JPEG_QUALITY
+    );
     if (
-      ENABLE_ANNOTATIONS &&
-      Array.isArray(normalized.annotations) &&
-      normalized.annotations.length > 0
+      res.width > 0 &&
+      res.height > 0 &&
+      res.byteSize > 0 &&
+      res.dataUrl.startsWith('data:image/jpeg;base64,')
     ) {
-      drawAnnotationsOnCanvas(ctx, outW, outH, normalized.annotations);
+      console.log(
+        `[PhotoResize] edited export: ${res.width}x${res.height}, ${Math.round(res.byteSize / 1024)}KB (q=${UPLOAD_EDITED_JPEG_QUALITY}) in ${Math.round(performance.now() - t0)} ms`
+      );
+      return res;
     }
+    console.log(
+      `[PhotoResize] edited export invalid result, falling back in ${Math.round(performance.now() - t0)} ms`
+    );
+  } catch {
+    console.log(
+      `[PhotoResize] edited export error, falling back in ${Math.round(performance.now() - t0)} ms`
+    );
   }
 
-  const dataUrl = outCanvas.toDataURL('image/jpeg', 0.85);
-  return {
-    base64: stripDataUrlPrefix(dataUrl),
-    dataUrl,
-  };
+  return renderEditedJpegInternal(img, params, maxSide, 0.85);
 }
 
 export function base64ToBlob(base64: string, mime: string): Blob {
