@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ApiError,
   ENABLE_BATCH,
   ENABLE_FORMAT_CHOICE,
   ENABLE_NEW_LIST,
@@ -21,6 +22,9 @@ import {
 import type { BuildReportFormat, ReportListRow } from '../types';
 import { base64ToBlob, downloadBlob } from '../utils/imageProcessing';
 import { ErrorBanner } from './ErrorBanner';
+
+export const BATCH_PARALLEL = true;
+export const BATCH_CONCURRENCY = 3;
 
 const COMPANY_LOGO_URL =
   'https://res.cloudinary.com/dorqvdstv/image/upload/v1785116299/AN_Logo_Color_xzz9l2.png';
@@ -193,6 +197,27 @@ function alignMatchingPdfName(
   return pdfFile;
 }
 
+interface SingleReportBuildResult {
+  files: BuiltDownloadFile[];
+  failedLabels: string[];
+}
+
+function isNeedLoginError(err: unknown): boolean {
+  if (err instanceof ApiError && err.needLogin === true) {
+    return true;
+  }
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'needLogin' in err &&
+      (err as { needLogin?: unknown }).needLogin === true
+  );
+}
+
+function formatSeconds(ms: number): string {
+  return (ms / 1000).toFixed(2);
+}
+
 export function ListScreen({
   session,
   onSelectReport,
@@ -334,126 +359,331 @@ export function ListScreen({
     if (isBatchWorking || selectedIds.length === 0) return;
     const targets = [...selectedIds];
     const total = targets.length;
+    if (total < 1) return;
+
     setError(null);
     setMaxLimitNotice(false);
 
     const succeeded: BuiltDownloadFile[] = [];
     const failed: string[] = [];
+    const batchStart = performance.now();
+
+    const formatProgressLabel = (count: number) =>
+      !ENABLE_FORMAT_CHOICE
+        ? `Report ${count} of ${total}...`
+        : `Building report ${count} of ${total}...`;
+
+    async function buildSingleReport(
+      reportNo: string,
+      allowBothSplitFallback: boolean
+    ): Promise<SingleReportBuildResult> {
+      if (!ENABLE_FORMAT_CHOICE) {
+        try {
+          const res = await apiBuildReport(sessionRef.current, reportNo, 'docx');
+          if (!res.data) {
+            throw new Error('Missing file data');
+          }
+          const mime = res.mime || DOCX_MIME;
+          const fileName = res.fileName || `${reportNo}.docx`;
+          const blob = base64ToBlob(res.data, mime);
+          return { files: [{ fileName, blob }], failedLabels: [] };
+        } catch (err) {
+          if (isNeedLoginError(err)) throw err;
+          return { files: [], failedLabels: [reportNo] };
+        }
+      }
+
+      if (format === 'docx') {
+        try {
+          const res = await apiBuildReport(sessionRef.current, reportNo, 'docx');
+          const docxFile = validateBuiltFile(res, '.docx', DOCX_MIME);
+          if (docxFile) {
+            return { files: [docxFile], failedLabels: [] };
+          }
+          return { files: [], failedLabels: [`${reportNo} (Word)`] };
+        } catch (err) {
+          if (isNeedLoginError(err)) throw err;
+          return { files: [], failedLabels: [`${reportNo} (Word)`] };
+        }
+      }
+
+      if (format === 'pdf') {
+        try {
+          const res = await apiBuildReport(sessionRef.current, reportNo, 'pdf');
+          const pdfFile = validateBuiltFile(res, '.pdf', PDF_MIME);
+          if (pdfFile) {
+            return { files: [pdfFile], failedLabels: [] };
+          }
+          return { files: [], failedLabels: [`${reportNo} (PDF)`] };
+        } catch (err) {
+          if (isNeedLoginError(err)) throw err;
+          return { files: [], failedLabels: [`${reportNo} (PDF)`] };
+        }
+      }
+
+      // format === 'both'
+      let initialDocx: BuiltDownloadFile | null = null;
+      let initialPdf: BuiltDownloadFile | null = null;
+      try {
+        const res = await apiBuildReport(sessionRef.current, reportNo, 'both');
+        initialDocx = validateBuiltFile(res, '.docx', DOCX_MIME);
+        initialPdf = validateBuiltFile(res.pdf, '.pdf', PDF_MIME);
+      } catch (err) {
+        if (isNeedLoginError(err)) throw err;
+        initialDocx = null;
+        initialPdf = null;
+      }
+
+      if (initialDocx && initialPdf) {
+        return {
+          files: [initialDocx, alignMatchingPdfName(initialDocx, initialPdf)],
+          failedLabels: [],
+        };
+      }
+
+      if (!allowBothSplitFallback) {
+        const files: BuiltDownloadFile[] = [];
+        const failedLabels: string[] = [];
+        if (initialDocx) {
+          files.push(initialDocx);
+        } else {
+          failedLabels.push(`${reportNo} (Word)`);
+        }
+        if (initialPdf) {
+          files.push(initialPdf);
+        } else {
+          failedLabels.push(`${reportNo} (PDF)`);
+        }
+        return { files, failedLabels };
+      }
+
+      // Fallback: try once more with two separate requests (docx then pdf)
+      let retryDocx: BuiltDownloadFile | null = null;
+      try {
+        const docxRes = await apiBuildReport(
+          sessionRef.current,
+          reportNo,
+          'docx'
+        );
+        retryDocx = validateBuiltFile(docxRes, '.docx', DOCX_MIME);
+      } catch (err) {
+        if (isNeedLoginError(err)) throw err;
+        retryDocx = null;
+      }
+
+      let retryPdf: BuiltDownloadFile | null = null;
+      try {
+        const pdfRes = await apiBuildReport(
+          sessionRef.current,
+          reportNo,
+          'pdf'
+        );
+        retryPdf = validateBuiltFile(pdfRes, '.pdf', PDF_MIME);
+      } catch (err) {
+        if (isNeedLoginError(err)) throw err;
+        retryPdf = null;
+      }
+
+      const finalDocx = retryDocx ?? initialDocx;
+      const finalPdf = retryPdf ?? initialPdf;
+
+      if (finalDocx && finalPdf) {
+        return {
+          files: [finalDocx, alignMatchingPdfName(finalDocx, finalPdf)],
+          failedLabels: [],
+        };
+      }
+
+      const files: BuiltDownloadFile[] = [];
+      const failedLabels: string[] = [];
+      if (finalDocx) {
+        files.push(finalDocx);
+      } else {
+        failedLabels.push(`${reportNo} (Word)`);
+      }
+      if (finalPdf) {
+        files.push(finalPdf);
+      } else {
+        failedLabels.push(`${reportNo} (PDF)`);
+      }
+      return { files, failedLabels };
+    }
 
     try {
-      for (let i = 0; i < total; i++) {
-        const reportNo = targets[i];
+      let sessionExpired = false;
+      let sessionExpiredMessage: string | null = null;
 
-        if (!ENABLE_FORMAT_CHOICE) {
-          setBatchProgress(`Report ${i + 1} of ${total}...`);
+      if (!BATCH_PARALLEL) {
+        for (let i = 0; i < total; i++) {
+          const reportNo = targets[i];
+          setBatchProgress(formatProgressLabel(i + 1));
+          const reportStart = performance.now();
           try {
-            const res = await apiBuildReport(sessionRef.current, reportNo, 'docx');
-            if (!res.data) {
-              throw new Error('Missing file data');
+            const res = await buildSingleReport(reportNo, true);
+            succeeded.push(...res.files);
+            failed.push(...res.failedLabels);
+            console.log(
+              `[BatchDownload] ${reportNo}: ${formatSeconds(performance.now() - reportStart)}s (${res.failedLabels.length === 0 ? 'ok' : 'failed'})`
+            );
+          } catch (err) {
+            if (isNeedLoginError(err)) {
+              sessionExpired = true;
+              sessionExpiredMessage =
+                err instanceof Error
+                  ? err.message
+                  : 'Session expired. Please log in again.';
+              break;
             }
-            const mime = res.mime || DOCX_MIME;
-            const fileName = res.fileName || `${reportNo}.docx`;
-            const blob = base64ToBlob(res.data, mime);
-            succeeded.push({ fileName, blob });
-          } catch {
-            failed.push(reportNo);
+            failed.push(
+              !ENABLE_FORMAT_CHOICE
+                ? reportNo
+                : format === 'pdf'
+                  ? `${reportNo} (PDF)`
+                  : `${reportNo} (Word)`
+            );
           }
-          continue;
+        }
+      } else {
+        const resultsByIndex: Array<SingleReportBuildResult | null> = new Array(
+          total
+        ).fill(null);
+        const retryIndices: number[] = [];
+        let finishedCount = 0;
+        let nextIndex = 0;
+
+        setBatchProgress(formatProgressLabel(0));
+
+        const workerCount = Math.max(
+          1,
+          Math.min(Math.floor(BATCH_CONCURRENCY) || 1, total)
+        );
+
+        const runWorker = async () => {
+          while (!sessionExpired && nextIndex < total) {
+            const idx = nextIndex++;
+            const reportNo = targets[idx];
+            const reportStart = performance.now();
+            try {
+              const res = await buildSingleReport(reportNo, false);
+              if (res.failedLabels.length === 0) {
+                resultsByIndex[idx] = res;
+                finishedCount += 1;
+                setBatchProgress(formatProgressLabel(finishedCount));
+                console.log(
+                  `[BatchDownload] ${reportNo}: ${formatSeconds(performance.now() - reportStart)}s (ok)`
+                );
+              } else {
+                retryIndices.push(idx);
+                console.log(
+                  `[BatchDownload] ${reportNo}: ${formatSeconds(performance.now() - reportStart)}s (failed in parallel, queued for solo retry)`
+                );
+              }
+            } catch (err) {
+              if (isNeedLoginError(err)) {
+                sessionExpired = true;
+                sessionExpiredMessage =
+                  err instanceof Error
+                    ? err.message
+                    : 'Session expired. Please log in again.';
+                break;
+              }
+              retryIndices.push(idx);
+              console.log(
+                `[BatchDownload] ${reportNo}: ${formatSeconds(performance.now() - reportStart)}s (error in parallel, queued for solo retry)`
+              );
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+        // Pool is now empty: retry any failed report ONCE alone in ticked order
+        if (!sessionExpired && retryIndices.length > 0) {
+          retryIndices.sort((a, b) => a - b);
+          for (const idx of retryIndices) {
+            if (sessionExpired) break;
+            const reportNo = targets[idx];
+            const retryStart = performance.now();
+            try {
+              const retryRes = await buildSingleReport(reportNo, true);
+              resultsByIndex[idx] = retryRes;
+              finishedCount += 1;
+              setBatchProgress(formatProgressLabel(finishedCount));
+              console.log(
+                `[BatchDownload] ${reportNo} (solo retry): ${formatSeconds(performance.now() - retryStart)}s (${retryRes.failedLabels.length === 0 ? 'ok' : 'failed'})`
+              );
+            } catch (err) {
+              if (isNeedLoginError(err)) {
+                sessionExpired = true;
+                sessionExpiredMessage =
+                  err instanceof Error
+                    ? err.message
+                    : 'Session expired. Please log in again.';
+                break;
+              }
+              const fallbackFailed =
+                !ENABLE_FORMAT_CHOICE
+                  ? [reportNo]
+                  : format === 'both'
+                    ? [`${reportNo} (Word)`, `${reportNo} (PDF)`]
+                    : format === 'pdf'
+                      ? [`${reportNo} (PDF)`]
+                      : [`${reportNo} (Word)`];
+              resultsByIndex[idx] = { files: [], failedLabels: fallbackFailed };
+              finishedCount += 1;
+              setBatchProgress(formatProgressLabel(finishedCount));
+              console.log(
+                `[BatchDownload] ${reportNo} (solo retry): ${formatSeconds(performance.now() - retryStart)}s (failed)`
+              );
+            }
+          }
         }
 
-        setBatchProgress(`Building report ${i + 1} of ${total}...`);
-
-        if (format === 'docx') {
-          try {
-            const res = await apiBuildReport(sessionRef.current, reportNo, 'docx');
-            const docxFile = validateBuiltFile(res, '.docx', DOCX_MIME);
-            if (docxFile) {
-              succeeded.push(docxFile);
+        if (!sessionExpired) {
+          for (let i = 0; i < total; i++) {
+            const res = resultsByIndex[i];
+            if (res) {
+              succeeded.push(...res.files);
+              failed.push(...res.failedLabels);
             } else {
-              failed.push(`${reportNo} (Word)`);
-            }
-          } catch {
-            failed.push(`${reportNo} (Word)`);
-          }
-        } else if (format === 'pdf') {
-          try {
-            const res = await apiBuildReport(sessionRef.current, reportNo, 'pdf');
-            const pdfFile = validateBuiltFile(res, '.pdf', PDF_MIME);
-            if (pdfFile) {
-              succeeded.push(pdfFile);
-            } else {
-              failed.push(`${reportNo} (PDF)`);
-            }
-          } catch {
-            failed.push(`${reportNo} (PDF)`);
-          }
-        } else {
-          // format === 'both'
-          let initialDocx: BuiltDownloadFile | null = null;
-          let initialPdf: BuiltDownloadFile | null = null;
-          try {
-            const res = await apiBuildReport(sessionRef.current, reportNo, 'both');
-            initialDocx = validateBuiltFile(res, '.docx', DOCX_MIME);
-            initialPdf = validateBuiltFile(res.pdf, '.pdf', PDF_MIME);
-          } catch {
-            initialDocx = null;
-            initialPdf = null;
-          }
-
-          if (initialDocx && initialPdf) {
-            succeeded.push(
-              initialDocx,
-              alignMatchingPdfName(initialDocx, initialPdf)
-            );
-          } else {
-            // Fallback: try once more with two separate requests (docx then pdf)
-            let retryDocx: BuiltDownloadFile | null = null;
-            try {
-              const docxRes = await apiBuildReport(
-                sessionRef.current,
-                reportNo,
-                'docx'
-              );
-              retryDocx = validateBuiltFile(docxRes, '.docx', DOCX_MIME);
-            } catch {
-              retryDocx = null;
-            }
-
-            let retryPdf: BuiltDownloadFile | null = null;
-            try {
-              const pdfRes = await apiBuildReport(
-                sessionRef.current,
-                reportNo,
-                'pdf'
-              );
-              retryPdf = validateBuiltFile(pdfRes, '.pdf', PDF_MIME);
-            } catch {
-              retryPdf = null;
-            }
-
-            const finalDocx = retryDocx ?? initialDocx;
-            const finalPdf = retryPdf ?? initialPdf;
-
-            if (finalDocx && finalPdf) {
-              succeeded.push(
-                finalDocx,
-                alignMatchingPdfName(finalDocx, finalPdf)
-              );
-            } else {
-              if (finalDocx) {
-                succeeded.push(finalDocx);
+              const reportNo = targets[i];
+              if (!ENABLE_FORMAT_CHOICE) {
+                failed.push(reportNo);
+              } else if (format === 'both') {
+                failed.push(`${reportNo} (Word)`, `${reportNo} (PDF)`);
+              } else if (format === 'pdf') {
+                failed.push(`${reportNo} (PDF)`);
               } else {
                 failed.push(`${reportNo} (Word)`);
-              }
-              if (finalPdf) {
-                succeeded.push(finalPdf);
-              } else {
-                failed.push(`${reportNo} (PDF)`);
               }
             }
           }
         }
       }
+
+      const totalElapsedSec = formatSeconds(performance.now() - batchStart);
+
+      if (sessionExpired) {
+        console.log(
+          `[BatchDownload] Stopped after ${totalElapsedSec}s (session expired, login required)`
+        );
+        if (sessionExpiredMessage) {
+          setError(sessionExpiredMessage);
+        }
+        return;
+      }
+
+      const expectedFileCount =
+        ENABLE_FORMAT_CHOICE && format === 'both' ? total * 2 : total;
+      const accountedCount = succeeded.length + failed.length;
+      if (accountedCount !== expectedFileCount) {
+        console.warn(
+          `[BatchDownload] Count mismatch: delivered (${succeeded.length}) + failed (${failed.length}) !== expected (${expectedFileCount})`
+        );
+      }
+      console.log(
+        `[BatchDownload] Total batch time: ${totalElapsedSec}s (mode=${BATCH_PARALLEL ? `parallel x${BATCH_CONCURRENCY}` : 'sequential'}, ticked=${total}, deliveredFiles=${succeeded.length}, failed=${failed.length})`
+      );
 
       if (succeeded.length === 1) {
         downloadBlob(succeeded[0].blob, succeeded[0].fileName);
