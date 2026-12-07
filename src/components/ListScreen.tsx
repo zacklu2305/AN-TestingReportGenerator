@@ -25,6 +25,7 @@ import { ErrorBanner } from './ErrorBanner';
 
 export const BATCH_PARALLEL = true;
 export const BATCH_CONCURRENCY = 3;
+export const SHOW_UNSENT_ONLY_BY_DEFAULT = true;
 
 const COMPANY_LOGO_URL =
   'https://res.cloudinary.com/dorqvdstv/image/upload/v1785116299/AN_Logo_Color_xzz9l2.png';
@@ -64,6 +65,10 @@ function extractNumberParts(reportNo: string): number[] {
   const matches = String(reportNo || '').match(/\d+/g);
   if (!matches) return [];
   return matches.map((part) => Number.parseInt(part, 10));
+}
+
+function isRowSent(row: ReportListRow): boolean {
+  return (row as ReportListRow & { sent?: unknown }).sent === true;
 }
 
 function compareVncaDesc(a: ReportListRow, b: ReportListRow): number {
@@ -272,6 +277,11 @@ export function ListScreen({
   useEffect(() => {
     if (ENABLE_NEW_LIST) {
       fetchList('');
+    }
+  }, [fetchList]);
+
+  useEffect(() => {
+    if (ENABLE_NEW_LIST) {
       return;
     }
 
@@ -287,24 +297,52 @@ export function ListScreen({
   }, [query, fetchList]);
 
   // Sorted and filtered rows for the new list screen
-  const visibleRows = useMemo(() => {
-    if (!ENABLE_NEW_LIST) return rows;
-
-    const sorted = [...rows].sort(compareVncaDesc);
-    const trimmed = query.trim().toLowerCase();
-
-    if (!trimmed) {
-      return sorted.slice(0, DEFAULT_ROW_LIMIT);
+  const { visibleRows, searchError } = useMemo(() => {
+    if (!ENABLE_NEW_LIST) {
+      return { visibleRows: rows, searchError: null as string | null };
     }
 
-    const matched = sorted.filter((row) => {
-      const haystack = [row.reportNo, row.buyer, row.factory, row.color]
-        .map((v) => (v == null ? '' : String(v).toLowerCase()))
-        .join(' ');
-      return haystack.includes(trimmed);
-    });
+    try {
+      const fullRows = Array.isArray(rows)
+        ? rows.filter(
+            (row): row is ReportListRow =>
+              row !== null && row !== undefined && typeof row === 'object'
+          )
+        : [];
+      const sorted = [...fullRows].sort(compareVncaDesc);
+      const trimmed = String(query ?? '').trim().toLowerCase();
 
-    return matched.slice(0, SEARCH_ROW_LIMIT);
+      if (!trimmed) {
+        const defaultPool = SHOW_UNSENT_ONLY_BY_DEFAULT
+          ? sorted.filter((row) => !isRowSent(row))
+          : sorted;
+        return {
+          visibleRows: defaultPool.slice(0, DEFAULT_ROW_LIMIT),
+          searchError: null as string | null,
+        };
+      }
+
+      const matched = sorted.filter((row) => {
+        const fields = [row.reportNo, row.buyer, row.factory, row.color];
+        return fields.some((field) => {
+          if (field === null || field === undefined) return false;
+          return String(field).toLowerCase().includes(trimmed);
+        });
+      });
+
+      return {
+        visibleRows: SHOW_UNSENT_ONLY_BY_DEFAULT
+          ? matched
+          : matched.slice(0, SEARCH_ROW_LIMIT),
+        searchError: null as string | null,
+      };
+    } catch (err) {
+      console.error('[ListScreen] Search error:', err);
+      return {
+        visibleRows: [] as ReportListRow[],
+        searchError: 'Could not search reports. Clear the search box or tap Refresh.',
+      };
+    }
   }, [rows, query]);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -1040,10 +1078,24 @@ export function ListScreen({
               Loading reports...
             </p>
           </div>
+        ) : searchError ? (
+          <section className="glass-panel p-6">
+            <div className="glass-inset flex h-[220px] items-center justify-center px-4 text-center text-[14px] text-[#86868b]">
+              {searchError}
+            </div>
+          </section>
+        ) : rows.length === 0 ? (
+          <section className="glass-panel p-6">
+            <div className="glass-inset flex h-[220px] items-center justify-center px-4 text-center text-[14px] text-[#86868b]">
+              No reports available.
+            </div>
+          </section>
         ) : visibleRows.length === 0 ? (
           <section className="glass-panel p-6">
-            <div className="glass-inset flex h-[220px] items-center justify-center text-[14px] text-[#86868b]">
-              No report found
+            <div className="glass-inset flex h-[220px] items-center justify-center px-4 text-center text-[14px] text-[#86868b]">
+              {SHOW_UNSENT_ONLY_BY_DEFAULT && !query.trim() && rows.length > 0
+                ? 'No unsent reports. Type in the search box to find any report.'
+                : 'No report found'}
             </div>
           </section>
         ) : (
@@ -1066,25 +1118,29 @@ export function ListScreen({
               </div>
 
               <div className="divide-y divide-black/[0.06]">
-                {visibleRows.map((row) => {
-                  const isChecked = selectedSet.has(row.reportNo);
-                  const buyer = row.buyer ? String(row.buyer).trim() : '';
-                  const factory = row.factory ? String(row.factory).trim() : '';
-                  const color = row.color ? String(row.color).trim() : '';
+                {visibleRows.map((row, idx) => {
+                  const reportNoText =
+                    row.reportNo == null ? '' : String(row.reportNo);
+                  const isChecked = selectedSet.has(reportNoText);
+                  const isSent = isRowSent(row);
+                  const buyer = row.buyer == null ? '' : String(row.buyer).trim();
+                  const factory =
+                    row.factory == null ? '' : String(row.factory).trim();
+                  const color = row.color == null ? '' : String(row.color).trim();
                   const mobileDetails = [buyer, factory, color]
                     .filter(Boolean)
                     .join(' · ');
 
                   return (
                     <button
-                      key={row.reportNo}
+                      key={reportNoText || `row-${idx}`}
                       type="button"
                       disabled={isBatchWorking}
                       onClick={() => {
                         if (selectMode) {
-                          handleToggleRowSelection(row.reportNo);
+                          handleToggleRowSelection(reportNoText);
                         } else {
-                          onSelectReport(row.reportNo);
+                          onSelectReport(reportNoText);
                         }
                       }}
                       className={`group flex w-full items-center gap-3 px-4 py-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#00227A] disabled:opacity-70 ${
@@ -1098,7 +1154,7 @@ export function ListScreen({
                         <span
                           role="checkbox"
                           aria-checked={isChecked}
-                          aria-label={`Select ${row.reportNo}`}
+                          aria-label={`Select ${reportNoText}`}
                           className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
                             isChecked
                               ? 'border-[#00227A] bg-[#00227A] text-white'
@@ -1115,8 +1171,13 @@ export function ListScreen({
                       <div className="min-w-0 flex-1 md:hidden">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] font-semibold text-[#00227A] font-mono-num break-words">
-                            {row.reportNo}
+                            {reportNoText}
                           </span>
+                          {SHOW_UNSENT_ONLY_BY_DEFAULT && isSent && (
+                            <span className="inline-flex items-center rounded-full border border-black/10 bg-black/[0.06] px-2.5 py-0.5 text-[11px] font-semibold text-[#525257] whitespace-nowrap">
+                              Sent
+                            </span>
+                          )}
                           {row.saved === true && (
                             <span className="inline-flex items-center rounded-full border border-[#34c759]/25 bg-[#34c759]/[0.1] px-2.5 py-0.5 text-[11px] font-semibold text-[#248a3d] whitespace-nowrap">
                               Saved
@@ -1134,8 +1195,13 @@ export function ListScreen({
                       <div className="hidden min-w-0 flex-1 md:grid md:grid-cols-[minmax(150px,1.2fr)_minmax(110px,1fr)_minmax(110px,1fr)_minmax(120px,1.2fr)] md:items-center md:gap-3">
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-[13px] font-semibold text-[#00227A] group-hover:text-[#0a35a3] font-mono-num">
-                            {row.reportNo}
+                            {reportNoText}
                           </span>
+                          {SHOW_UNSENT_ONLY_BY_DEFAULT && isSent && (
+                            <span className="inline-flex shrink-0 items-center rounded-full border border-black/10 bg-black/[0.06] px-2.5 py-0.5 text-[11px] font-semibold text-[#525257] whitespace-nowrap">
+                              Sent
+                            </span>
+                          )}
                           {row.saved === true && (
                             <span className="inline-flex shrink-0 items-center rounded-full border border-[#34c759]/25 bg-[#34c759]/[0.1] px-2.5 py-0.5 text-[11px] font-semibold text-[#248a3d] whitespace-nowrap">
                               Saved
