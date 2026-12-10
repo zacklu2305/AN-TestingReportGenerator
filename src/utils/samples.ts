@@ -4,6 +4,8 @@ export const MAX_SAMPLES = 6;
 export const MAX_SAMPLE_NAME_LENGTH = 40;
 export const MAX_SAVED_RESULTS_CHARS = 45000;
 
+export const ADH_PER_SAMPLE = true;
+
 export const PER_SAMPLE_FIELD_KEYS = new Set<string>([
   'GLOSS_RESULT',
   'DFT_RESULT',
@@ -12,6 +14,7 @@ export const PER_SAMPLE_FIELD_KEYS = new Set<string>([
   'UVA_RATING',
   'UVB_RATING',
   'HEAT_RATING',
+  ...(ADH_PER_SAMPLE ? ['CYCLE_ADH_RESULT', 'WATER_ADH_RESULT'] : []),
 ]);
 
 export const PER_SAMPLE_TABLE_KEYS = new Set<string>([
