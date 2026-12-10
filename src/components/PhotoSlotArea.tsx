@@ -9,6 +9,7 @@ import {
   ArrowRight,
   Camera,
   ImageIcon,
+  LayoutGrid,
   Loader2,
   Pencil,
   Trash2,
@@ -34,6 +35,10 @@ import {
 } from '../utils/imageProcessing';
 import type { PhotoThumbnailQueue } from '../utils/photoQueue';
 import { isPdfFile } from '../utils/pdfToImages';
+import {
+  COMPOSITE_PHOTO_V1,
+  CompositePhotoModal,
+} from './CompositePhotoModal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { PhotoEditorModal } from './PhotoEditorModal';
 import { SystemPdfCropModal } from './SystemPdfCropModal';
@@ -99,6 +104,11 @@ export function PhotoSlotArea({
     remainingSlots: number;
   } | null>(null);
   const isSystemPdfEnabled = ENABLE_SYSTEM_PDF && slot === 'SYSTEM';
+
+  // Optional Before / After + Zoom composite photo dialog (test slots only, never SYSTEM)
+  const [compositeOpen, setCompositeOpen] = useState(false);
+  const isCompositeEnabled =
+    COMPOSITE_PHOTO_V1 && slot !== 'SYSTEM' && !slot.startsWith('SYSTEM#');
 
   // Sequentially load edited thumbnails via the shared 1-at-a-time queue
   useEffect(() => {
@@ -271,16 +281,21 @@ export function PhotoSlotArea({
     }
   }
 
-  function handleEditorSave(params: PhotoParams) {
-    if (!editorSession) return;
+  function handleEditorSave(
+    params: PhotoParams,
+    compositeSourceImage?: HTMLImageElement
+  ): Promise<void> | void {
+    const isCompositeInsert = Boolean(compositeSourceImage);
     const currentEditor = editorSession;
+    if (!isCompositeInsert && !currentEditor) return Promise.resolve();
     const editedMaxSide = PHOTO_RESIZE_ON_UPLOAD
       ? 1600
       : slot === 'SYSTEM'
         ? 2400
         : 1600;
 
-    if (currentEditor.mode === 'new') {
+    if (isCompositeInsert || currentEditor?.mode === 'new') {
+      const sourceImage = compositeSourceImage ?? currentEditor!.sourceImage;
       let originalBase64: string;
       let editedResult: {
         base64: string;
@@ -290,13 +305,11 @@ export function PhotoSlotArea({
         byteSize: number;
       };
       try {
-        const srcW =
-          currentEditor.sourceImage.naturalWidth || currentEditor.sourceImage.width;
-        const srcH =
-          currentEditor.sourceImage.naturalHeight || currentEditor.sourceImage.height;
-        originalBase64 = buildOriginalJpegBase64(currentEditor.sourceImage);
+        const srcW = sourceImage.naturalWidth || sourceImage.width;
+        const srcH = sourceImage.naturalHeight || sourceImage.height;
+        originalBase64 = buildOriginalJpegBase64(sourceImage);
         editedResult = buildEditedJpegBase64(
-          currentEditor.sourceImage,
+          sourceImage,
           params,
           editedMaxSide
         );
@@ -314,9 +327,14 @@ export function PhotoSlotArea({
           }
         }
       } catch (err) {
+        if (isCompositeInsert) {
+          return Promise.reject(
+            err instanceof Error ? err : new Error('Failed to process photo.')
+          );
+        }
         onError(err instanceof Error ? err.message : 'Failed to process photo.');
         void openNextPendingFile();
-        return;
+        return Promise.resolve();
       }
 
       const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -331,15 +349,17 @@ export function PhotoSlotArea({
 
       onUpdateSlotPhotos(slot, (prev) => [...prev, tempPhoto]);
 
-      // Advance editor immediately to next selected file (or close) while this upload runs
-      void openNextPendingFile();
+      if (!isCompositeInsert) {
+        // Advance editor immediately to next selected file (or close) while this upload runs
+        void openNextPendingFile();
+      }
 
       // Send ONE savePhoto call immediately per photo
       const saveStart = performance.now();
       const origBytes = PHOTO_RESIZE_ON_UPLOAD
         ? estimateBase64ByteSize(originalBase64)
         : 0;
-      apiSavePhoto(session, {
+      const savePromise = apiSavePhoto(session, {
         reportNo,
         slot,
         original: originalBase64,
@@ -380,13 +400,16 @@ export function PhotoSlotArea({
           }
           onUpdateSlotPhotos(slot, (prev) => prev.filter((p) => p.id !== tempId));
           onError(err instanceof Error ? err.message : 'Failed to upload photo.');
+          if (isCompositeInsert) {
+            throw err;
+          }
         });
-      return;
+      return isCompositeInsert ? savePromise : Promise.resolve();
     }
 
     // Edit existing photo: send existing photoId with ONLY edited and params
-    const targetId = currentEditor.photoId;
-    if (!targetId) {
+    const targetId = currentEditor?.photoId;
+    if (!currentEditor || !targetId) {
       setEditorSession(null);
       return;
     }
@@ -600,16 +623,41 @@ export function PhotoSlotArea({
           className="hidden"
         />
 
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={remainingSlots <= 0}
-          className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#00227A]/45 bg-white/50 px-3.5 text-[12px] font-medium text-[#00227A] transition-colors hover:border-[#00227A] hover:bg-white/[0.82] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
-        >
-          <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{isSystemPdfEnabled ? 'Upload image or PDF' : 'Add photo'}</span>
-        </button>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={remainingSlots <= 0}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#00227A]/45 bg-white/50 px-3.5 text-[12px] font-medium text-[#00227A] transition-colors hover:border-[#00227A] hover:bg-white/[0.82] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+          >
+            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{isSystemPdfEnabled ? 'Upload image or PDF' : 'Add photo'}</span>
+          </button>
+
+          {isCompositeEnabled && (
+            <button
+              type="button"
+              onClick={() => setCompositeOpen(true)}
+              disabled={remainingSlots <= 0}
+              title={
+                remainingSlots <= 0
+                  ? `Maximum ${MAX_PHOTOS_PER_SLOT} photos reached`
+                  : undefined
+              }
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#1F3A8A]/45 bg-white/50 px-3.5 text-[12px] font-medium text-[#1F3A8A] transition-colors hover:border-[#1F3A8A] hover:bg-white/[0.82] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Before / After + Zoom</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {isCompositeEnabled && remainingSlots <= 0 && (
+        <p className="text-[11px] text-[#86868b]">
+          Maximum {MAX_PHOTOS_PER_SLOT} photos reached for this slot.
+        </p>
+      )}
 
       {photos.length > 0 && (
         <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-6">
@@ -688,6 +736,27 @@ export function PhotoSlotArea({
           remainingSlots={pdfSession.remainingSlots}
           onSavePage={handleSaveSystemPdfPage}
           onClose={() => setPdfSession(null)}
+        />
+      )}
+
+      {/* Optional Before / After + Zoom Composite Photo Modal */}
+      {isCompositeEnabled && compositeOpen && (
+        <CompositePhotoModal
+          open={true}
+          remainingSlots={remainingSlots}
+          onCancel={() => setCompositeOpen(false)}
+          onInsert={(compositeImage) =>
+            Promise.resolve(
+              handleEditorSave(
+                {
+                  ...DEFAULT_PHOTO_PARAMS,
+                  crop: { ...DEFAULT_PHOTO_PARAMS.crop },
+                  annotations: [],
+                },
+                compositeImage
+              )
+            )
+          }
         />
       )}
 
