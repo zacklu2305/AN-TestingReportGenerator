@@ -57,6 +57,8 @@ import {
   type SampleDeleteProgress,
 } from './SamplesCard';
 
+export const LINKED_BLOCKS_ON = true;
+
 interface ReportScreenProps {
   session: string;
   meta: AppMeta;
@@ -146,6 +148,55 @@ function buildProtocolCards(meta: AppMeta): ProtocolCard[] {
       block,
     });
   }
+
+  const positionCardAfter = (
+    targetBlockKey: string,
+    isAnchor: (card: ProtocolCard) => boolean
+  ) => {
+    const targetIdx = cards.findIndex(
+      (c) => c.kind === 'single' && c.blockKey === targetBlockKey
+    );
+    if (targetIdx === -1) return;
+
+    const anchorIdx = cards.findIndex(isAnchor);
+    if (anchorIdx === -1 || targetIdx === anchorIdx + 1) return;
+
+    const [targetCard] = cards.splice(targetIdx, 1);
+    const newAnchorIdx = cards.findIndex(isAnchor);
+    cards.splice(newAnchorIdx + 1, 0, targetCard);
+  };
+
+  positionCardAfter(
+    'CYCLE_ADH',
+    (c) =>
+      (c.kind === 'single' && c.blockKey === 'CYCLE') ||
+      (c.kind === 'shared-slot' &&
+        (c.visKey === 'CYCLE' || c.xrKey === 'CYCLE'))
+  );
+
+  positionCardAfter('WATER_ADH', (c) => {
+    if (c.kind === 'single') {
+      if (c.blockKey === 'WATER_ADH') return false;
+      return (
+        c.blockKey === 'WATER' ||
+        c.blockKey === 'WATER_RES' ||
+        c.blockKey === 'WATER_RESISTANCE' ||
+        c.block.slot === 'WATER' ||
+        (Array.isArray(c.block.fields) &&
+          c.block.fields.some(([k]) => k === 'WATER_HRS')) ||
+        /\bwater\s*resistance\b/i.test(c.block.label)
+      );
+    }
+    return (
+      c.slot === 'WATER' ||
+      c.visKey === 'WATER' ||
+      c.xrKey === 'WATER' ||
+      [c.visKey, c.xrKey].some((k) =>
+        Boolean(meta.blocks[k]?.fields?.some(([fk]) => fk === 'WATER_HRS'))
+      ) ||
+      /\bwater\s*resistance\b/i.test(c.title)
+    );
+  });
 
   return cards;
 }
@@ -423,6 +474,17 @@ export function ReportScreen({
                 nextEnabled.delete(card.xrKey);
               }
             }
+          }
+        }
+        if (
+          LINKED_BLOCKS_ON &&
+          meta.blocks['CYCLE'] &&
+          meta.blocks['CYCLE_ADH']
+        ) {
+          if (nextEnabled.has('CYCLE')) {
+            nextEnabled.add('CYCLE_ADH');
+          } else {
+            nextEnabled.delete('CYCLE_ADH');
           }
         }
         setEnabledBlocks(nextEnabled);
@@ -875,24 +937,55 @@ export function ReportScreen({
   }
 
   function handleToggleSingleBlock(blockKey: string, nextOn: boolean) {
+    const hasLinkedCycle =
+      LINKED_BLOCKS_ON &&
+      Boolean(meta.blocks['CYCLE']) &&
+      Boolean(meta.blocks['CYCLE_ADH']);
+
+    if (
+      hasLinkedCycle &&
+      blockKey === 'CYCLE_ADH' &&
+      !nextOn &&
+      (meta.blocks['CYCLE']?.always === true || enabledBlocks.has('CYCLE'))
+    ) {
+      return;
+    }
+
     setEnabledBlocks((prev) => {
       const next = new Set(prev);
       if (nextOn) {
         next.add(blockKey);
+        if (hasLinkedCycle && blockKey === 'CYCLE') {
+          next.add('CYCLE_ADH');
+        }
       } else {
         next.delete(blockKey);
+        if (hasLinkedCycle && blockKey === 'CYCLE') {
+          next.delete('CYCLE_ADH');
+        }
       }
       return next;
     });
-    if (nextOn && meta.blocks[blockKey]?.table && !tables[blockKey]) {
-      const defaultTimes = generateDefaultTimes(meta.blocks[blockKey], values);
-      setTables((prev) => ({
-        ...prev,
-        [blockKey]: createEmptyLabTable(
-          defaultTimes,
-          ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(blockKey)
-        ),
-      }));
+    if (nextOn) {
+      const keysToInit =
+        hasLinkedCycle && blockKey === 'CYCLE'
+          ? [blockKey, 'CYCLE_ADH']
+          : [blockKey];
+      for (const keyToInit of keysToInit) {
+        if (meta.blocks[keyToInit]?.table && !tables[keyToInit]) {
+          const defaultTimes = generateDefaultTimes(
+            meta.blocks[keyToInit],
+            values
+          );
+          setTables((prev) => ({
+            ...prev,
+            [keyToInit]: createEmptyLabTable(
+              defaultTimes,
+              ENABLE_PER_TIME_ZERO && isPerTimeZeroBlock(keyToInit)
+            ),
+          }));
+        }
+      }
     }
     setIsDirty(true);
   }
@@ -902,12 +995,24 @@ export function ReportScreen({
     xrKey: string,
     mode: 'off' | 'visual' | 'xrite'
   ) {
+    const hasLinkedCycle =
+      LINKED_BLOCKS_ON &&
+      Boolean(meta.blocks['CYCLE']) &&
+      Boolean(meta.blocks['CYCLE_ADH']);
+
     setEnabledBlocks((prev) => {
       const next = new Set(prev);
       next.delete(visKey);
       next.delete(xrKey);
       if (mode === 'visual') next.add(visKey);
       if (mode === 'xrite') next.add(xrKey);
+      if (hasLinkedCycle && (visKey === 'CYCLE' || xrKey === 'CYCLE')) {
+        if (next.has('CYCLE')) {
+          next.add('CYCLE_ADH');
+        } else {
+          next.delete('CYCLE_ADH');
+        }
+      }
       return next;
     });
     if (mode === 'xrite' && meta.blocks[xrKey]?.table && !tables[xrKey]) {
@@ -1680,6 +1785,12 @@ export function ReportScreen({
                   const { blockKey, block } = card;
                   const isAlways = block.always === true;
                   const isOn = isAlways || enabledBlocks.has(blockKey);
+                  const isLockedByCycle =
+                    LINKED_BLOCKS_ON &&
+                    blockKey === 'CYCLE_ADH' &&
+                    Boolean(meta.blocks['CYCLE']) &&
+                    (meta.blocks['CYCLE']?.always === true ||
+                      enabledBlocks.has('CYCLE'));
                   const showSamplePill =
                     samplesActive &&
                     isOn &&
@@ -1700,6 +1811,11 @@ export function ReportScreen({
                               {activeSampleName}
                             </span>
                           )}
+                          {isLockedByCycle && (
+                            <span className="text-[12px] font-medium text-[#6e6e73]">
+                              Required for Hot &amp; Cold
+                            </span>
+                          )}
                         </div>
 
                         {isAlways ? (
@@ -1711,11 +1827,18 @@ export function ReportScreen({
                             type="button"
                             role="switch"
                             aria-checked={isOn}
+                            aria-disabled={isLockedByCycle}
+                            disabled={isLockedByCycle}
                             aria-label={`Toggle ${block.label}`}
-                            onClick={() => handleToggleSingleBlock(blockKey, !isOn)}
-                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00227A] ${
-                              isOn ? 'bg-[#00227A]' : 'bg-black/15'
-                            }`}
+                            onClick={() => {
+                              if (isLockedByCycle) return;
+                              handleToggleSingleBlock(blockKey, !isOn);
+                            }}
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00227A] ${
+                              isLockedByCycle
+                                ? 'cursor-not-allowed opacity-65'
+                                : 'cursor-pointer'
+                            } ${isOn ? 'bg-[#00227A]' : 'bg-black/15'}`}
                           >
                             <span
                               className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
