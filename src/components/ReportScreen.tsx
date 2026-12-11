@@ -32,11 +32,13 @@ import type {
 import { base64ToBlob, downloadBlob } from '../utils/imageProcessing';
 import { PhotoThumbnailQueue } from '../utils/photoQueue';
 import {
+  ADH_PER_SAMPLE,
   MAX_SAMPLES,
   MAX_SAMPLE_NAME_LENGTH,
   MAX_SAVED_RESULTS_CHARS,
   PER_SAMPLE_FIELD_KEYS,
   PER_SAMPLE_TABLE_KEYS,
+  SHARED_SEPARATE_MODE_V1,
   blockHasPerSampleContent,
   getSampleSlotName,
   isPerSampleField,
@@ -58,6 +60,25 @@ import {
 } from './SamplesCard';
 
 export const LINKED_BLOCKS_ON = true;
+export { ADH_PER_SAMPLE, SHARED_SEPARATE_MODE_V1 };
+
+type SharedSeparateMode = 'shared' | 'separate';
+
+function normalizeSharedSeparateMode(
+  raw: string | undefined
+): SharedSeparateMode {
+  return raw === 'separate' ? 'separate' : 'shared';
+}
+
+function isWaterMainBlock(blockKey: string, block: BlockMeta): boolean {
+  if (blockKey === 'WATER_ADH') return false;
+  return (
+    blockKey === 'WATER' ||
+    blockKey === 'WATER_RES' ||
+    blockKey === 'WATER_RESISTANCE' ||
+    block.slot === 'WATER'
+  );
+}
 
 interface ReportScreenProps {
   session: string;
@@ -752,6 +773,23 @@ export function ReportScreen({
     [meta, customTimedTables, samplesActive, activeSampleIndex]
   );
 
+  const cycleMode: SharedSeparateMode = SHARED_SEPARATE_MODE_V1
+    ? normalizeSharedSeparateMode(values.CYCLE_MODE)
+    : 'shared';
+  const waterMode: SharedSeparateMode = SHARED_SEPARATE_MODE_V1
+    ? normalizeSharedSeparateMode(values.WATER_MODE)
+    : 'shared';
+
+  const handleSharedSeparateModeChange = useCallback(
+    (modeKey: 'CYCLE_MODE' | 'WATER_MODE', nextMode: SharedSeparateMode) => {
+      const current = normalizeSharedSeparateMode(values[modeKey]);
+      if (current === nextMode) return;
+      setValues((prev) => ({ ...prev, [modeKey]: nextMode }));
+      setIsDirty(true);
+    },
+    [values]
+  );
+
   const handleTableChange = useCallback(
     (blockKey: string, nextTable: LabTableData) => {
       if (samplesActive && activeSampleIndex > 0 && isPerSampleTable(blockKey)) {
@@ -1099,10 +1137,16 @@ export function ReportScreen({
       outTables[key] = serializeTableForSave(key, block, tables[key]);
     }
 
+    const outValues: Record<string, string> = { ...values };
+    if (SHARED_SEPARATE_MODE_V1) {
+      outValues.CYCLE_MODE = normalizeSharedSeparateMode(outValues.CYCLE_MODE);
+      outValues.WATER_MODE = normalizeSharedSeparateMode(outValues.WATER_MODE);
+    }
+
     const payload: SavedResults = {
       size,
       blocks: orderedBlocks,
-      values: { ...values },
+      values: outValues,
       tables: outTables,
     };
 
@@ -1263,20 +1307,94 @@ export function ReportScreen({
 
   function renderBlockBody(blockKey: string, block: BlockMeta) {
     const fields = Array.isArray(block.fields) ? block.fields : [];
-    const effectiveSlot =
-      block.slot && samplesEnabled
+    const isCycleMain = blockKey === 'CYCLE';
+    const isWaterMain = isWaterMainBlock(blockKey, block);
+    const isWaterAdh = blockKey === 'WATER_ADH';
+
+    const showModeSwitch =
+      SHARED_SEPARATE_MODE_V1 && samplesActive && (isCycleMain || isWaterMain);
+    const modeKey: 'CYCLE_MODE' | 'WATER_MODE' = isCycleMain
+      ? 'CYCLE_MODE'
+      : 'WATER_MODE';
+    const blockMode: SharedSeparateMode = isCycleMain ? cycleMode : waterMode;
+
+    const isSharedModeBlock =
+      SHARED_SEPARATE_MODE_V1 &&
+      samplesActive &&
+      ((isCycleMain && cycleMode === 'shared') ||
+        ((isWaterMain || isWaterAdh) && waterMode === 'shared'));
+    const hideSharedOnSecondarySample =
+      isSharedModeBlock && activeSampleIndex > 0;
+
+    const visibleFields = hideSharedOnSecondarySample
+      ? fields.filter(([fieldKey]) => {
+          if (isCycleMain && fieldKey === 'CYCLE_RESULT') return false;
+          if (isWaterMain && fieldKey === 'WATER_RESULT') return false;
+          if (isWaterAdh && fieldKey === 'WATER_ADH_RESULT') return false;
+          return true;
+        })
+      : fields;
+
+    const hidePhotoSlot = hideSharedOnSecondarySample;
+    const effectiveSlot = hidePhotoSlot
+      ? ''
+      : block.slot && samplesEnabled
         ? getSampleSlotName(block.slot, activeSampleIndex, samplesActive)
         : block.slot;
     const samplePhotoCaption =
       samplesActive && block.slot && block.slot !== 'SYSTEM'
-        ? `Photos of ${activeSampleName}. A photo shared by all samples: add it under the first sample.`
+        ? isSharedModeBlock
+          ? 'Shared photos for all samples.'
+          : `Photos of ${activeSampleName}. A photo shared by all samples: add it under the first sample.`
         : undefined;
+    const firstSampleName = samples[0] ?? 'sample 1';
 
     return (
       <div className="mt-4 space-y-4">
-        {fields.length > 0 && (
+        {showModeSwitch && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="radiogroup"
+              aria-label={`${block.label} sample mode`}
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {(
+                [
+                  ['shared', 'Shared'],
+                  ['separate', 'Separate'],
+                ] as const
+              ).map(([opt, optLabel]) => {
+                const selected = blockMode === opt;
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => handleSharedSeparateModeChange(modeKey, opt)}
+                    className={`${
+                      selected ? 'glass-pill-active' : 'glass-pill'
+                    } px-3 py-1 text-[12px] font-medium whitespace-nowrap shrink-0`}
+                  >
+                    {optLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {hideSharedOnSecondarySample && (
+          <p className="text-[12px] text-[#86868b]">
+            {isWaterAdh
+              ? `Shared across samples — adhesion result and photos are under ${firstSampleName}.`
+              : `Shared across samples — result and photos are under ${firstSampleName}.`}
+          </p>
+        )}
+
+        {visibleFields.length > 0 && (
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-            {fields.map(([fieldKey, label]) => {
+            {visibleFields.map(([fieldKey, label]) => {
               const sampleSuffix =
                 samplesActive && isPerSampleField(fieldKey)
                   ? `_s${activeSampleIndex + 1}`
@@ -1791,9 +1909,17 @@ export function ReportScreen({
                     Boolean(meta.blocks['CYCLE']) &&
                     (meta.blocks['CYCLE']?.always === true ||
                       enabledBlocks.has('CYCLE'));
+                  const isSharedOnlyCard =
+                    SHARED_SEPARATE_MODE_V1 &&
+                    samplesActive &&
+                    ((blockKey === 'CYCLE' && cycleMode === 'shared') ||
+                      ((isWaterMainBlock(blockKey, block) ||
+                        blockKey === 'WATER_ADH') &&
+                        waterMode === 'shared'));
                   const showSamplePill =
                     samplesActive &&
                     isOn &&
+                    !isSharedOnlyCard &&
                     blockHasPerSampleContent(blockKey, block);
 
                   return (
