@@ -7,17 +7,73 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 
+/** Single on/off switch for comma-to-dot decimal normalization & typing filter on L*, a*, b* cells. */
+export const DECIMAL_NORMALIZE_ON = true;
+
 /** Single on/off switch for the mobile touch ± sign-toggle button on L*, a*, b* cells. */
-export const ENABLE_TOUCH_SIGN_TOGGLE = true;
+export const SIGN_BUTTON_ON = true;
 
 const BUTTON_SIZE = 40;
 const BUTTON_GAP = 6;
 const VIEWPORT_MARGIN = 8;
 
 /**
- * Flips the sign of a numeric L*, a*, b* string while preserving the user's
- * decimal separator (comma or dot). Returns null if the value cannot be read
- * as a number (or partial numeric input while typing).
+ * Filters live typing in L*, a*, b* inputs when DECIMAL_NORMALIZE_ON is true:
+ * - Accepts digits, both ',' and '.', a leading '-', and temporary lone '-' / '-,' / '-.'.
+ * - Ignores letters, extra '-' signs, and any second decimal separator.
+ * - Preserves legacy non-numeric text while deleting so old corrupted data does not crash.
+ */
+export function filterLabTypingInput(raw: string, prevValue = ''): string {
+  if (!DECIMAL_NORMALIZE_ON) return raw;
+  if (raw === '') return '';
+
+  const prevWasNonNumeric =
+    prevValue.trim() !== '' &&
+    !/^[+-]?(?:\d*(?:[.,]\d*)?)$/.test(prevValue.trim());
+  if (prevWasNonNumeric && raw.length < prevValue.length) {
+    return raw;
+  }
+
+  let out = '';
+  let hasSign = false;
+  let hasSep = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '-' && out.length === 0 && !hasSign) {
+      out += '-';
+      hasSign = true;
+    } else if (ch >= '0' && ch <= '9') {
+      out += ch;
+    } else if ((ch === '.' || ch === ',') && !hasSep) {
+      out += ch;
+      hasSep = true;
+    }
+  }
+  return out;
+}
+
+/**
+ * Converts a valid numeric value using a comma decimal separator to a dot ("52,19" -> "52.19")
+ * without changing the number of decimals the user typed.
+ * Leaves non-numeric strings unchanged so user text is never lost or turned into NaN.
+ */
+export function normalizeLabDecimal(value: string | undefined): string {
+  if (value == null) return '';
+  if (!DECIMAL_NORMALIZE_ON) return value;
+  const trimmed = value.trim();
+  if (trimmed === '') return '';
+  if (/^[+-]?(?:\d+(?:,\d*)?|,\d+)$/.test(trimmed)) {
+    return trimmed.replace(',', '.');
+  }
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
+    return trimmed;
+  }
+  return value;
+}
+
+/**
+ * Flips the sign of a numeric L*, a*, b* string.
+ * Returns null if the value cannot be read as a number (or partial numeric input while typing).
  */
 export function toggleLabNumberSign(raw: string): string | null {
   const trimmed = raw.trim();
@@ -42,7 +98,7 @@ export function toggleLabNumberSign(raw: string): string | null {
 
 /**
  * Treats temporary lone sign / separator states ("-", "-,", "-.", etc.) as empty
- * when saving, while leaving all valid numeric strings untouched.
+ * when saving, and normalizes valid comma decimals to dots when DECIMAL_NORMALIZE_ON is true.
  */
 export function sanitizeLabValueForSave(value: string | undefined): string {
   if (value == null) return '';
@@ -60,10 +116,10 @@ export function sanitizeLabValueForSave(value: string | undefined): string {
   ) {
     return '';
   }
-  return value;
+  return DECIMAL_NORMALIZE_ON ? normalizeLabDecimal(value) : value;
 }
 
-function detectTouchDevice(): boolean {
+export function detectTouchDevice(): boolean {
   try {
     if (typeof window === 'undefined') return false;
     if (typeof window.matchMedia !== 'function') return false;
@@ -146,11 +202,10 @@ export function LabNumberInput({
     }
   }, []);
 
-  const showButton =
-    ENABLE_TOUCH_SIGN_TOGGLE && focused && isTouch && pos !== null;
+  const showButton = SIGN_BUTTON_ON && focused && isTouch && pos !== null;
 
   useEffect(() => {
-    if (!ENABLE_TOUCH_SIGN_TOGGLE || !focused || !isTouch) {
+    if (!SIGN_BUTTON_ON || !focused || !isTouch) {
       setPos(null);
       return;
     }
@@ -225,9 +280,17 @@ export function LabNumberInput({
         type="text"
         inputMode="decimal"
         value={value}
-        onChange={(e) => onValueChange(e.target.value)}
+        onChange={(e) => {
+          const raw = e.target.value;
+          const next = DECIMAL_NORMALIZE_ON
+            ? filterLabTypingInput(raw, valueRef.current)
+            : raw;
+          if (next !== valueRef.current || !DECIMAL_NORMALIZE_ON) {
+            onValueChange(next);
+          }
+        }}
         onFocus={(e) => {
-          if (ENABLE_TOUCH_SIGN_TOGGLE) {
+          if (SIGN_BUTTON_ON) {
             const touch = detectTouchDevice();
             setIsTouch(touch);
             setFocused(true);
@@ -237,6 +300,12 @@ export function LabNumberInput({
         onBlur={(e) => {
           setFocused(false);
           setPos(null);
+          if (DECIMAL_NORMALIZE_ON) {
+            const normalized = normalizeLabDecimal(valueRef.current);
+            if (normalized !== valueRef.current) {
+              onValueChangeRef.current(normalized);
+            }
+          }
           onBlur?.(e);
         }}
       />

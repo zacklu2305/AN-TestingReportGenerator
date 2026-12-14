@@ -48,12 +48,23 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ErrorBanner } from './ErrorBanner';
 import { LabTable, parseLabNumber } from './LabTable';
-import { sanitizeLabValueForSave } from './LabNumberInput';
+import {
+  DECIMAL_NORMALIZE_ON,
+  SIGN_BUTTON_ON,
+  normalizeLabDecimal,
+  sanitizeLabValueForSave,
+} from './LabNumberInput';
 import {
   PerTimeZeroLabTable,
   isPerTimeZeroBlock,
 } from './PerTimeZeroLabTable';
 import { PhotoSlotArea } from './PhotoSlotArea';
+import {
+  QUICK_ENTRY_PHONE_ON,
+  QuickEntryPhoneView,
+  detectPhoneQuickEntry,
+  type QuickEntryTestEntry,
+} from './QuickEntryPhoneView';
 import {
   SamplesCard,
   SamplesErrorBoundary,
@@ -61,7 +72,13 @@ import {
 } from './SamplesCard';
 
 export const LINKED_BLOCKS_ON = true;
-export { ADH_PER_SAMPLE, SHARED_SEPARATE_MODE_V1 };
+export {
+  ADH_PER_SAMPLE,
+  DECIMAL_NORMALIZE_ON,
+  QUICK_ENTRY_PHONE_ON,
+  SHARED_SEPARATE_MODE_V1,
+  SIGN_BUTTON_ON,
+};
 
 type SharedSeparateMode = 'shared' | 'separate';
 
@@ -285,16 +302,16 @@ function normalizeLabTable(
     .map((t) => Number(t))
     .filter((t) => Number.isFinite(t) && t > 0);
   const base = {
-    L: saved.base?.L != null ? String(saved.base.L) : '',
-    a: saved.base?.a != null ? String(saved.base.a) : '',
-    b: saved.base?.b != null ? String(saved.base.b) : '',
+    L: saved.base?.L != null ? normalizeLabDecimal(String(saved.base.L)) : '',
+    a: saved.base?.a != null ? normalizeLabDecimal(String(saved.base.a)) : '',
+    b: saved.base?.b != null ? normalizeLabDecimal(String(saved.base.b)) : '',
   };
   const rows: LabRowReading[] = times.map((_, idx) => {
     const r = saved.rows?.[idx];
     const baseFields = {
-      L: r?.L != null ? String(r.L) : '',
-      a: r?.a != null ? String(r.a) : '',
-      b: r?.b != null ? String(r.b) : '',
+      L: r?.L != null ? normalizeLabDecimal(String(r.L)) : '',
+      a: r?.a != null ? normalizeLabDecimal(String(r.a)) : '',
+      b: r?.b != null ? normalizeLabDecimal(String(r.b)) : '',
     };
     if (!perTimeZero) {
       return baseFields;
@@ -302,9 +319,18 @@ function normalizeLabTable(
     const savedRowBase =
       r && r.base && typeof r.base === 'object'
         ? {
-            L: r.base.L != null ? String(r.base.L) : '',
-            a: r.base.a != null ? String(r.base.a) : '',
-            b: r.base.b != null ? String(r.base.b) : '',
+            L:
+              r.base.L != null
+                ? normalizeLabDecimal(String(r.base.L))
+                : '',
+            a:
+              r.base.a != null
+                ? normalizeLabDecimal(String(r.base.a))
+                : '',
+            b:
+              r.base.b != null
+                ? normalizeLabDecimal(String(r.base.b))
+                : '',
           }
         : { L: base.L, a: base.a, b: base.b };
     return {
@@ -386,9 +412,37 @@ export function ReportScreen({
   const [headerHeight, setHeaderHeight] = useState<number>(60);
   const isMountedRef = useRef(true);
 
+  const [isPhoneViewport, setIsPhoneViewport] = useState<boolean>(() =>
+    detectPhoneQuickEntry()
+  );
+  const [quickEntryMode, setQuickEntryMode] = useState<boolean>(() =>
+    detectPhoneQuickEntry()
+  );
+
   const photoQueueRef = useRef<PhotoThumbnailQueue>(new PhotoThumbnailQueue());
 
   const protocolCards = useMemo(() => buildProtocolCards(meta), [meta]);
+  const activeQuickTests = useMemo<QuickEntryTestEntry[]>(() => {
+    const list: QuickEntryTestEntry[] = [];
+    for (const card of protocolCards) {
+      if (card.kind === 'shared-slot') {
+        const activeKey = enabledBlocks.has(card.xrKey)
+          ? card.xrKey
+          : enabledBlocks.has(card.visKey)
+            ? card.visKey
+            : null;
+        if (activeKey && meta.blocks[activeKey]) {
+          list.push({ blockKey: activeKey, block: meta.blocks[activeKey] });
+        }
+      } else {
+        if (card.block.always === true || enabledBlocks.has(card.blockKey)) {
+          list.push({ blockKey: card.blockKey, block: card.block });
+        }
+      }
+    }
+    return list;
+  }, [protocolCards, enabledBlocks, meta.blocks]);
+
   const hasUploadingPhotos = useMemo(
     () => photos.some((p) => p.uploading),
     [photos]
@@ -407,6 +461,30 @@ export function ReportScreen({
       isMountedRef.current = false;
     };
   }, []);
+
+  // Track phone touch viewport safely; fall back to full view on any failure or desktop width
+  useEffect(() => {
+    if (!QUICK_ENTRY_PHONE_ON) {
+      setIsPhoneViewport(false);
+      return;
+    }
+    const updatePhone = () => {
+      setIsPhoneViewport(detectPhoneQuickEntry());
+    };
+    updatePhone();
+    window.addEventListener('resize', updatePhone);
+    window.addEventListener('orientationchange', updatePhone);
+    return () => {
+      window.removeEventListener('resize', updatePhone);
+      window.removeEventListener('orientationchange', updatePhone);
+    };
+  }, []);
+
+  // Default phones to Quick Entry whenever a report is opened
+  useEffect(() => {
+    if (!QUICK_ENTRY_PHONE_ON) return;
+    setQuickEntryMode(detectPhoneQuickEntry());
+  }, [reportNo]);
 
   // Measure header height so the sticky Editing bar sits right below it
   useEffect(() => {
@@ -1488,6 +1566,65 @@ export function ReportScreen({
   const lastSampleName =
     samples.length > 0 ? samples[samples.length - 1] : '';
 
+  const showQuickEntry =
+    QUICK_ENTRY_PHONE_ON && isPhoneViewport && quickEntryMode;
+
+  if (showQuickEntry) {
+    return (
+      <>
+        <QuickEntryPhoneView
+          session={session}
+          reportNo={reportNo}
+          general={general}
+          loading={loading}
+          error={error}
+          onError={setError}
+          activeTests={activeQuickTests}
+          samples={samples}
+          samplesActive={samplesActive}
+          samplesEnabled={samplesEnabled}
+          activeSampleIndex={activeSampleIndex}
+          activeSampleName={activeSampleName}
+          onSelectSample={(idx) => setSelectedSampleIndex(idx)}
+          cycleMode={cycleMode}
+          waterMode={waterMode}
+          onSharedSeparateModeChange={handleSharedSeparateModeChange}
+          getFieldDisplayValue={getFieldDisplayValue}
+          onFieldChange={handleFieldChange}
+          getTableDisplayData={getTableDisplayData}
+          onTableChange={handleTableChange}
+          getSlotPhotos={getSlotPhotos}
+          photoQueue={photoQueueRef.current}
+          onUpdateSlotPhotos={handleUpdateSlotPhotos}
+          saving={saving}
+          isDirty={isDirty}
+          savedTime={savedTime}
+          onSave={performSave}
+          onBackClick={handleBackClick}
+          onSwitchToFullView={() => setQuickEntryMode(false)}
+        />
+
+        <ConfirmDialog
+          open={confirmBackOpen}
+          title="Unsaved changes"
+          message="You have unsaved changes in this report. Would you like to save before leaving?"
+          confirmLabel="Save & leave"
+          secondaryLabel="Discard"
+          onConfirm={async () => {
+            setConfirmBackOpen(false);
+            const ok = await performSave();
+            if (ok) onBack();
+          }}
+          onSecondary={() => {
+            setConfirmBackOpen(false);
+            onBack();
+          }}
+          onCancel={() => setConfirmBackOpen(false)}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-dvh flex flex-col pb-12">
       {/* Top Sticky Liquid Glass Nav */}
@@ -1533,8 +1670,17 @@ export function ReportScreen({
             </h1>
           </div>
 
-          {/* Right: Save + Word Download button */}
+          {/* Right: Quick entry (phones only) + Save + Word Download button */}
           <div className="flex items-center gap-2 shrink-0">
+            {QUICK_ENTRY_PHONE_ON && isPhoneViewport && (
+              <button
+                type="button"
+                onClick={() => setQuickEntryMode(true)}
+                className="glass-pill inline-flex h-9 items-center px-3 text-[13px] font-semibold text-[#00227A] whitespace-nowrap"
+              >
+                Quick entry
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void performSave()}

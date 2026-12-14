@@ -28,7 +28,7 @@ export function parseLabNumber(value: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function computeDeltas(
+export function computeLabDeltas(
   base: LabReading,
   reading: LabReading
 ): { dL: number; da: number; db: number; de: number } | null {
@@ -57,11 +57,15 @@ function computeDeltas(
   return { dL, da, db, de };
 }
 
-function formatSigned(val: number): string {
+const computeDeltas = computeLabDeltas;
+
+export function formatLabSigned(val: number): string {
   const fixed = val.toFixed(2);
   if (val > 0 && fixed !== '0.00') return `+${fixed}`;
   return fixed;
 }
+
+const formatSigned = formatLabSigned;
 
 export function LabTable({ blockKey, tableMeta, data, onChange }: LabTableProps) {
   const [newHourInput, setNewHourInput] = useState('');
