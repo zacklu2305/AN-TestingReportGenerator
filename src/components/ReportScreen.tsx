@@ -48,6 +48,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ErrorBanner } from './ErrorBanner';
 import { LabTable, parseLabNumber } from './LabTable';
+import { sanitizeLabValueForSave } from './LabNumberInput';
 import {
   PerTimeZeroLabTable,
   isPerTimeZeroBlock,
@@ -1093,21 +1094,25 @@ export function ReportScreen({
         const r = t.rows[idx];
         const rowBase = r?.base
           ? {
-              L: r.base.L ?? '',
-              a: r.base.a ?? '',
-              b: r.base.b ?? '',
+              L: sanitizeLabValueForSave(r.base.L),
+              a: sanitizeLabValueForSave(r.base.a),
+              b: sanitizeLabValueForSave(r.base.b),
             }
           : { L: '', a: '', b: '' };
         return {
-          L: r?.L ?? '',
-          a: r?.a ?? '',
-          b: r?.b ?? '',
+          L: sanitizeLabValueForSave(r?.L),
+          a: sanitizeLabValueForSave(r?.a),
+          b: sanitizeLabValueForSave(r?.b),
           base: rowBase,
         };
       });
       const firstBase = outRows[0]?.base
         ? { ...outRows[0].base }
-        : { L: t.base.L, a: t.base.a, b: t.base.b };
+        : {
+            L: sanitizeLabValueForSave(t.base.L),
+            a: sanitizeLabValueForSave(t.base.a),
+            b: sanitizeLabValueForSave(t.base.b),
+          };
       return {
         times: [...t.times],
         base: firstBase,
@@ -1116,11 +1121,15 @@ export function ReportScreen({
     }
     return {
       times: [...t.times],
-      base: { L: t.base.L, a: t.base.a, b: t.base.b },
+      base: {
+        L: sanitizeLabValueForSave(t.base.L),
+        a: sanitizeLabValueForSave(t.base.a),
+        b: sanitizeLabValueForSave(t.base.b),
+      },
       rows: t.times.map((_, idx) => ({
-        L: t.rows[idx]?.L ?? '',
-        a: t.rows[idx]?.a ?? '',
-        b: t.rows[idx]?.b ?? '',
+        L: sanitizeLabValueForSave(t.rows[idx]?.L),
+        a: sanitizeLabValueForSave(t.rows[idx]?.a),
+        b: sanitizeLabValueForSave(t.rows[idx]?.b),
       })),
     };
   }

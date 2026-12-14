@@ -2,6 +2,7 @@ import { useState, type KeyboardEvent } from 'react';
 import { Plus, X } from 'lucide-react';
 import { ENABLE_QUV_ABS_DELTA, getForgetfulInputAttrs } from '../api';
 import type { BlockTableMeta, LabReading, LabTableData } from '../types';
+import { LabNumberInput } from './LabNumberInput';
 
 interface LabTableProps {
   blockKey?: string;
@@ -200,32 +201,26 @@ export function LabTable({ blockKey, tableMeta, data, onChange }: LabTableProps)
           {/* 0hr baseline row */}
           <div className="grid grid-cols-[54px_1fr_1fr_1fr_62px] items-center gap-1.5 rounded-[12px] bg-white/55 border border-black/[0.06] p-1.5">
             <div className="text-[13px] font-semibold text-[#1d1d1f] font-mono-num">0 hr</div>
-            <input
+            <LabNumberInput
               {...getForgetfulInputAttrs(`${tableKeyPrefix}_base_l`)}
-              type="text"
-              inputMode="decimal"
               value={data.base.L}
-              onChange={(e) => handleBaseChange('L', e.target.value)}
+              onValueChange={(val) => handleBaseChange('L', val)}
               placeholder="L*"
               aria-label="0 hour L star"
               className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
             />
-            <input
+            <LabNumberInput
               {...getForgetfulInputAttrs(`${tableKeyPrefix}_base_a`)}
-              type="text"
-              inputMode="decimal"
               value={data.base.a}
-              onChange={(e) => handleBaseChange('a', e.target.value)}
+              onValueChange={(val) => handleBaseChange('a', val)}
               placeholder="a*"
               aria-label="0 hour a star"
               className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
             />
-            <input
+            <LabNumberInput
               {...getForgetfulInputAttrs(`${tableKeyPrefix}_base_b`)}
-              type="text"
-              inputMode="decimal"
               value={data.base.b}
-              onChange={(e) => handleBaseChange('b', e.target.value)}
+              onValueChange={(val) => handleBaseChange('b', val)}
               placeholder="b*"
               aria-label="0 hour b star"
               className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
@@ -251,38 +246,32 @@ export function LabTable({ blockKey, tableMeta, data, onChange }: LabTableProps)
                     <div className="text-[13px] font-medium text-[#1d1d1f] font-mono-num">
                       {hr} hr
                     </div>
-                    <input
+                    <LabNumberInput
                       {...getForgetfulInputAttrs(
                         `${tableKeyPrefix}_hr_${String(hr).replace('.', 'p')}_l`
                       )}
-                      type="text"
-                      inputMode="decimal"
                       value={row.L}
-                      onChange={(e) => handleRowChange(idx, 'L', e.target.value)}
+                      onValueChange={(val) => handleRowChange(idx, 'L', val)}
                       placeholder="L*"
                       aria-label={`${hr} hour L star`}
                       className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                     />
-                    <input
+                    <LabNumberInput
                       {...getForgetfulInputAttrs(
                         `${tableKeyPrefix}_hr_${String(hr).replace('.', 'p')}_a`
                       )}
-                      type="text"
-                      inputMode="decimal"
                       value={row.a}
-                      onChange={(e) => handleRowChange(idx, 'a', e.target.value)}
+                      onValueChange={(val) => handleRowChange(idx, 'a', val)}
                       placeholder="a*"
                       aria-label={`${hr} hour a star`}
                       className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                     />
-                    <input
+                    <LabNumberInput
                       {...getForgetfulInputAttrs(
                         `${tableKeyPrefix}_hr_${String(hr).replace('.', 'p')}_b`
                       )}
-                      type="text"
-                      inputMode="decimal"
                       value={row.b}
-                      onChange={(e) => handleRowChange(idx, 'b', e.target.value)}
+                      onValueChange={(val) => handleRowChange(idx, 'b', val)}
                       placeholder="b*"
                       aria-label={`${hr} hour b star`}
                       className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"

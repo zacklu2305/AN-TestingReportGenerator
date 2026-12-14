@@ -8,6 +8,7 @@ import type {
   LabTableData,
 } from '../types';
 import { parseLabNumber } from './LabTable';
+import { LabNumberInput } from './LabNumberInput';
 
 export const PER_TIME_ZERO_BLOCKS = new Set([
   'YEL_UVA_XR',
@@ -280,43 +281,37 @@ export function PerTimeZeroLabTable({
                           for {hr} hr
                         </div>
                       </div>
-                      <input
+                      <LabNumberInput
                         {...getForgetfulInputAttrs(
                           `${tableKeyPrefix}_hr_${hrKey}_base_l`
                         )}
-                        type="text"
-                        inputMode="decimal"
                         value={rowBase.L}
-                        onChange={(e) =>
-                          handleGroupBaseChange(idx, 'L', e.target.value)
+                        onValueChange={(val) =>
+                          handleGroupBaseChange(idx, 'L', val)
                         }
                         placeholder="L*"
                         aria-label={`0 hour for ${hr} hour L star`}
                         className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                       />
-                      <input
+                      <LabNumberInput
                         {...getForgetfulInputAttrs(
                           `${tableKeyPrefix}_hr_${hrKey}_base_a`
                         )}
-                        type="text"
-                        inputMode="decimal"
                         value={rowBase.a}
-                        onChange={(e) =>
-                          handleGroupBaseChange(idx, 'a', e.target.value)
+                        onValueChange={(val) =>
+                          handleGroupBaseChange(idx, 'a', val)
                         }
                         placeholder="a*"
                         aria-label={`0 hour for ${hr} hour a star`}
                         className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                       />
-                      <input
+                      <LabNumberInput
                         {...getForgetfulInputAttrs(
                           `${tableKeyPrefix}_hr_${hrKey}_base_b`
                         )}
-                        type="text"
-                        inputMode="decimal"
                         value={rowBase.b}
-                        onChange={(e) =>
-                          handleGroupBaseChange(idx, 'b', e.target.value)
+                        onValueChange={(val) =>
+                          handleGroupBaseChange(idx, 'b', val)
                         }
                         placeholder="b*"
                         aria-label={`0 hour for ${hr} hour b star`}
@@ -333,43 +328,37 @@ export function PerTimeZeroLabTable({
                         <div className="text-[13px] font-medium text-[#1d1d1f] font-mono-num">
                           {hr} hr
                         </div>
-                        <input
+                        <LabNumberInput
                           {...getForgetfulInputAttrs(
                             `${tableKeyPrefix}_hr_${hrKey}_l`
                           )}
-                          type="text"
-                          inputMode="decimal"
                           value={row.L}
-                          onChange={(e) =>
-                            handleRowChange(idx, 'L', e.target.value)
+                          onValueChange={(val) =>
+                            handleRowChange(idx, 'L', val)
                           }
                           placeholder="L*"
                           aria-label={`${hr} hour L star`}
                           className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                         />
-                        <input
+                        <LabNumberInput
                           {...getForgetfulInputAttrs(
                             `${tableKeyPrefix}_hr_${hrKey}_a`
                           )}
-                          type="text"
-                          inputMode="decimal"
                           value={row.a}
-                          onChange={(e) =>
-                            handleRowChange(idx, 'a', e.target.value)
+                          onValueChange={(val) =>
+                            handleRowChange(idx, 'a', val)
                           }
                           placeholder="a*"
                           aria-label={`${hr} hour a star`}
                           className="glass-input w-full min-w-0 h-10 px-2 text-[16px] sm:text-[13px] font-mono-num placeholder:font-sans placeholder:text-[#86868b]"
                         />
-                        <input
+                        <LabNumberInput
                           {...getForgetfulInputAttrs(
                             `${tableKeyPrefix}_hr_${hrKey}_b`
                           )}
-                          type="text"
-                          inputMode="decimal"
                           value={row.b}
-                          onChange={(e) =>
-                            handleRowChange(idx, 'b', e.target.value)
+                          onValueChange={(val) =>
+                            handleRowChange(idx, 'b', val)
                           }
                           placeholder="b*"
                           aria-label={`${hr} hour b star`}
